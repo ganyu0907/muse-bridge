@@ -187,7 +187,8 @@ test('工具 agents 与卡片：只给 dimensio 的不进 Claude；ctx.tools.add
     ctx.tools.add({ name: 'both', description: '查天气', params: { city: { type: 'string', required: true } }, handler: ({ city }, turn) => ({ card: { title: city + ' 晴', fields: [{ label: '温度', value: '23°' }], image: 'javascript:alert(1)' } }) });
     ctx.claude.prompt('给 dimensio 的说明', { agents: ['dimensio'] });
   });
-  assert.throws(() => kernel.contextOf(id).tools.add({ name: 'x', agents: ['codex'], handler: () => 1 }), /不认识/);
+  // 六期起 Codex 也收插件工具；不认识的 agent 名照旧拒
+  assert.throws(() => kernel.contextOf(id).tools.add({ name: 'x', agents: ['gemini'], handler: () => 1 }), /不认识/);
   const plug = CT.pluginClaudeTurn(turnOf(HOST));
   const key = CT.serverKeyOf(id);
   assert.ok(plug.mcpServers[key]);
@@ -228,6 +229,21 @@ test('MCP 端点：实例凭据才认；列出 dimensio 工具并能调用（只
   assert.equal(got[0].owner.kind, 'admin');
   await kernel.setEnabled(id, false);
   await kernel.setEnabled(id2, false);
+});
+
+test('dimensio 的 notify 事件落到实例主人名下的推送（手机 App 轮询的 pushes）；空正文拒、没凭据 401', async () => {
+  const { recentPushes } = await import('../runtime/push-notices.mjs');
+  const post = (body, tok) => fetch(base + '/agent/events', { method: 'POST', headers: { 'content-type': 'application/json', ...(tok ? { authorization: 'Bearer ' + tok } : {}) }, body: JSON.stringify(body) });
+  assert.equal((await post({ event: 'notify', payload: { message: 'x' } })).status, 401);
+  const tok = ensureHostSecret();
+  assert.equal((await post({ event: 'notify', payload: { message: '  ' } }, tok)).status, 400);
+  const before = recentPushes('admin').length;
+  const r = await post({ event: 'notify', payload: { title: 'dimensio · 在等你批准', message: '「修登录」在等你批准（Bash）', sessionId: 'dim-1' } }, tok);
+  assert.equal(r.status, 200);
+  const list = recentPushes('admin');
+  assert.equal(list.length, before + 1);
+  assert.equal(list.at(-1).message, '「修登录」在等你批准（Bash）');
+  assert.equal(list.at(-1).sessionId, null, 'dimensio 的会话 id 不冒充 Claude 会话');
 });
 
 test('ctx.net：proxy / fetch 时限', async () => {
@@ -290,4 +306,23 @@ test('模型请求中间件：依次改、only own 只管自己的服务、出�
   assert.deepEqual(other, { a: 1, temperature: 0.1 });
   await kernel.setEnabled(id, false);
   assert.equal(MS.hasModelMiddleware(), false, '停用后撤掉');
+});
+
+test('本机模型插件要的核心能力（12-04）：agents() 列上 codex、能力名、停用原因传到 onDispose', async () => {
+  const { PLUGIN_FEATURES } = await import('./engines.mjs');
+  for (const f of ['dispose.reason', 'models.codex', 'models.agentHeader', 'models.local', 'models.takeover']) assert.ok(PLUGIN_FEATURES.includes(f), f);
+  let agents = null, has = null;
+  const reasons = [];
+  const id = await addPlugin((ctx) => {
+    agents = ctx.models.agents();
+    has = ctx.has('models.codex');
+    ctx.onDispose((...args) => reasons.push(args.length ? 'arg' : ctx.disposeReason));
+  });
+  assert.deepEqual(agents.map((a) => a.id), ['claude', 'dimensio', 'codex', 'agy']);   // 9.73 起 Antigravity 也能接外接模型
+  assert.equal(agents.find((a) => a.id === 'agy').label, 'Antigravity');
+  assert.equal(agents.find((a) => a.id === 'codex').label, 'Codex');
+  assert.equal(typeof agents.find((a) => a.id === 'codex').available, 'boolean');
+  assert.equal(has, true);
+  await kernel.setEnabled(id, false);
+  assert.deepEqual(reasons, ['disable']);
 });

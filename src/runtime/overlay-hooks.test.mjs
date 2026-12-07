@@ -70,7 +70,7 @@ test('号池用量与手机额度环全交给 overlay 用量来源，参数原�
   assert.deepEqual(probedInfo('a'), { plan: 'pro', error: null, at: 2 });
   assert.equal(await maybeRefreshLimits(), true);
   assert.deepEqual(calls.map((c) => c[0]), ['make', 'poolUsage', 'refreshAccounts', 'probedInfo', 'maybeRefreshLimits']);   // 只造一次
-  assert.deepEqual(calls[0][1], ['activeAccountId', 'activeToken', 'applyProbedLimits', 'bucket', 'listAccountsWithTokens', 'loginToken', 'oauthToken']);
+  assert.deepEqual(calls[0][1], ['accountPlan', 'activeAccountId', 'activeToken', 'applyProbedLimits', 'bucket', 'listAccountsWithTokens', 'loginPlan', 'loginToken', 'noteFiveHourPresence', 'notePlanTier', 'noteUpgradePaths', 'oauthToken', 'planFromTier']);
   assert.deepEqual(calls[1][1], { force: true });
   assert.deepEqual(calls[2].slice(1), [['a'], 1234]);
 });
@@ -84,4 +84,10 @@ test('交给用量来源的 core 函数可用', () => {
   assert.deepEqual(core.bucket(h, '5h'), { status: 'allowed', pct: 25, resetsAt: 2000000000000 });
   core.applyProbedLimits({ five_hour: core.bucket(h, '5h') }, 'a');
   assert.equal(accountLimits('a').five_hour.pct, 25);
+});
+
+test('registerOverlayRoutes：overlay 里没有 registerRoutes 钩子时什么都不挂', async () => {
+  const { registerOverlayRoutes } = await import('./overlay-hooks.mjs');
+  const { createRouter } = await import('./router.mjs');
+  assert.equal(await registerOverlayRoutes(createRouter(), {}), false);
 });

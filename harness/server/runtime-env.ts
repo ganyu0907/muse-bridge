@@ -10,7 +10,6 @@ export type EnvArea =
   | "服务" // 端口、绑定、令牌、来源白名单
   | "路径" // 数据目录与文件的位置
   | "厂商" // 模型厂商的 key / 型号 / 地址
-  | "本机模型" // llama.cpp 本机 provider
   | "知识与记忆"
   | "联网搜索"
   | "网络" // 出站代理与探测
@@ -58,6 +57,7 @@ export const ENV_REGISTRY: readonly EnvVar[] = [
   { name: "DIMENSIO_SHARED_PROVIDERS_DIR", area: "路径", description: "管理员那份自定义服务目录（只读）：成员实例据此用管理员标了「共享给成员」的服务；bridge 拉起成员实例时给" },
   { name: "MEMORY_DIR", area: "路径", description: "记忆库目录（按工作区分）", default: "<数据目录>/memory" },
   { name: "KNOWLEDGE_DIR", area: "路径", description: "项目知识索引目录", default: "<数据目录>/knowledge" },
+  { name: "DIMENSIO_USER_CONFIG_DIRS", area: "路径", description: "用户级 agent 配置目录列表（按 PATH 分隔符，前面的优先）：hooks 的 settings.json、skills/、commands/ 从这里读；成员实例不读", default: "~/.dimensio;~/.claude" },
   { name: "DIMENSIO_GLOBAL_GUIDE", area: "路径", description: "全局 GUIDE.md（每个新会话都带的个人指南）", default: "~/.dimensio/GUIDE.md" },
   { name: "HARNESS_ENV_FILE", area: "路径", description: "启动时加载的 .env 文件", default: "<数据目录>/.env" },
 
@@ -88,25 +88,26 @@ export const ENV_REGISTRY: readonly EnvVar[] = [
   { name: "GEMINI_MODEL", area: "厂商", description: "Gemini 默认型号", default: "目录里的默认" },
   { name: "GEMINI_BASE_URL", area: "厂商", description: "Gemini 接口地址", default: "目录里的地址" },
 
-  // ── 本机模型 ──
-  { name: "LOCAL_API_KEY", area: "本机模型", description: "本机 llama.cpp 的 key（一般随便填）", default: "local", secret: true },
-  { name: "LOCAL_MODEL", area: "本机模型", description: "本机默认型号", default: "目录里的默认" },
-  { name: "LOCAL_BASE_URL", area: "本机模型", description: "本机 llama-server 地址", default: "目录里的地址" },
-  { name: "LOCAL_START_SCRIPT", area: "本机模型", description: "「本机」胶囊启动模型用的脚本", default: "E:\\LLM\\start-qwen.bat" },
-  { name: "LOCAL_AI_SETTINGS", area: "本机模型", description: "「本机」面板里的启动参数（上下文 / 缓存精度 / 视觉 / MTP）存放位置", default: "启动脚本同目录的 local-ai.json" },
-  { name: "STRATA_START_SCRIPT", area: "本机模型", description: "Strata（Qwen3.8 Flash Next 125B）的启动脚本", default: "E:\\Strata\\start-strata.bat" },
-  { name: "STRATA_BASE_URL", area: "本机模型", description: "Strata 服务地址（不带 /v1）", default: "http://127.0.0.1:8081" },
-  { name: "STRATA_AI_SETTINGS", area: "本机模型", description: "Strata 的启动参数存放位置", default: "启动脚本同目录的 local-ai.json" },
-
   // ── 知识与记忆 ──
   { name: "KNOWLEDGE_AUTO_SEMANTIC", area: "知识与记忆", description: "每轮自动召回是否带语义检索；0 = 只用关键词", default: "开" },
   { name: "KNOWLEDGE_EMBEDDING_API_KEY", area: "知识与记忆", description: "语义检索的 embedding key；没有就用通义 key", secret: true },
-  { name: "KNOWLEDGE_EMBEDDING_BASE_URL", area: "知识与记忆", description: "embedding 接口地址；没有就用通义 / 视觉的地址", default: "DashScope 兼容地址" },
+  { name: "KNOWLEDGE_EMBEDDING_BASE_URL", area: "知识与记忆", description: "embedding 接口地址；配了自己的 embedding key 时默认 DashScope 兼容地址，借用通义 key 时跟着通义那家服务的地址", default: "DashScope 兼容地址" },
   { name: "KNOWLEDGE_EMBEDDING_MODEL", area: "知识与记忆", description: "embedding 型号", default: "text-embedding-v4" },
   { name: "KNOWLEDGE_EMBEDDING_DIMENSIONS", area: "知识与记忆", description: "embedding 维度", default: "256" },
   { name: "DIMENSIO_EXTERNAL_MEMORY", area: "知识与记忆", description: "K8 外部记忆库只读挂载：`<库目录>` 或 `<库目录>=><工作区>|<工作区>`，分号分隔；默认不挂" },
   { name: "DIMENSIO_MEMORY_EXTRACT", area: "知识与记忆", description: "瘦身 P0-1：run 之后的记忆沉淀；0 = 关（测试默认关，要测时设 1）", default: "开" },
   { name: "DIMENSIO_MEMORY_EXTRACT_TIMEOUT_MS", area: "超时与重试", description: "记忆沉淀那次旁路请求的时限（每次尝试）", default: "120000" },
+  { name: "DIMENSIO_MEMORY_DREAM", area: "知识与记忆", description: "空闲时的离线记忆整理（memory-dream.ts）；0 = 整个关（测试默认关）。设置里的「空闲时整理记忆」只关自动那部分", default: "开" },
+  {
+    name: "DIMENSIO_GLOBAL_MEMORY_SCOPE",
+    area: "知识与记忆",
+    description:
+      "全局层记忆的作用域：workspace = 按会话的工作区各存一份（<记忆目录>/global-scoped/<工作区键>，互相看不见；评测臂默认开，防同一臂各题各次串味）；" +
+      "不设或别的值 = 正式服行为，全局层只有 <记忆目录>/global 一份、所有工作区共用。开着时设置页记忆面板的「全局」只看当前工作空间那份",
+    default: "不设（共用一份）",
+  },
+  { name: "DIMENSIO_PROFILE_OVERRIDES", area: "测试", description: "评测臂的模型档案覆盖：{ \"<家族>\" | \"*\": 档案片段 } 的 JSON，叠在家族覆盖之上（evals/ab/matrix.ts 的变体文件写进来）；正式服不设" },
+  { name: "DIMENSIO_MEMORY_DREAM_MODEL", area: "知识与记忆", description: "离线记忆整理用的模型，写成 <厂商>/<型号>；不给就用该工作区最近一个会话的（评测用）" },
 
   // ── 联网搜索 ──
   { name: "WEBSEARCH_BACKENDS", area: "联网搜索", description: "钉死后端顺序（逗号分隔：zhipu / kimi / deepseek / qwen / gemini / anthropic / mimo / ddg）；不给就当前会话那家的原生搜索排第一，其余按可用的自动排" },
@@ -124,7 +125,7 @@ export const ENV_REGISTRY: readonly EnvVar[] = [
   // ── 网络 ──
   { name: "DIMENSIO_OUTBOUND_PROXY", area: "网络", description: "出站代理：auto（探测本机代理）/ off（直连）/ 代理地址", default: "auto" },
   { name: "BRIDGE_PROXY_PORTS", area: "网络", description: "auto 模式下探测的本机代理端口（逗号分隔）" },
-  { name: "BRIDGE_PROXY_PROBES", area: "网络", description: "判断代理能不能出海的探测地址（逗号分隔）", default: "google generate_204 两个" },
+  { name: "BRIDGE_PROXY_PROBES", area: "网络", description: "判断代理能不能出海的探测地址（逗号分隔）", default: "google generate_204 两个（HTTPS 与明文各一份）" },
 
   // ── 超时与重试 ──
   { name: "DIMENSIO_STREAM_FIRST_BYTE_MS", area: "超时与重试", description: "模型流式响应首字节最多等多久", default: "300000" },
@@ -164,6 +165,16 @@ export const ENV_REGISTRY: readonly EnvVar[] = [
   { name: "CHECKPOINTS", area: "检查点", description: "off = 不拍影子 git 检查点", default: "开" },
   { name: "CHECKPOINT_MAX_FILE_MB", area: "检查点", description: "检查点收录的单文件大小上限（MB）" },
   { name: "CHECKPOINT_MAX_SESSIONS", area: "检查点", description: "保留检查点的会话数上限" },
+  {
+    name: "CHECKPOINT_MODE",
+    area: "检查点",
+    description: "auto = 按工作区大小分档；full = 一律整目录快照（超时仍会切档）；touched = 一律只备份编辑工具改过的文件",
+    default: "auto",
+  },
+  { name: "CHECKPOINT_FULL_MAX_FILES", area: "检查点", description: "整目录快照的文件数上限，超了这个工作区的会话改为只备份改过的文件", default: "20000" },
+  { name: "CHECKPOINT_FULL_MAX_MB", area: "检查点", description: "整目录快照的体积上限（MB，不含超限的单个大文件）", default: "1024" },
+  { name: "CHECKPOINT_STAGE_BUDGET_MS", area: "检查点", description: "一次整目录快照（git add -A）最多等多久，超时掐掉并改档", default: "15000" },
+  { name: "CHECKPOINT_PROBE_BUDGET_MS", area: "检查点", description: "判断工作区大小（列文件 + 统计体积）最多等多久，超时按大工作区算", default: "4000" },
 
   // ── bridge 集成 ──
   { name: "BRIDGE_PORT", area: "bridge 集成", description: "托管 harness 的 bridge 端口（控制面端口之一）" },
@@ -177,11 +188,9 @@ export const ENV_REGISTRY: readonly EnvVar[] = [
   { name: "BRIDGE_DEVICE_SECRET", area: "bridge 集成", description: "调内部设备接口时出示的凭据：管理员实例是主机密钥，用户实例是 bridge 按人铸的令牌（dvt1.…，只能操作他自己的电脑）", secret: true },
   { name: "BRIDGE_PLUGIN_API", area: "bridge 集成", description: "bridge 本机地址：「bridge 插件」连接器（插件给 dimensio 的工具，/agent/mcp/plugins）与回合回报（/agent/events）用；与设备开关无关" },
   { name: "BRIDGE_PLUGIN_SECRET", area: "bridge 集成", description: "连 bridge 插件端点时出示的同机实例凭据（同 BRIDGE_DEVICE_SECRET 的取法）", secret: true },
-  { name: "DIMENSIO_EDGE_EXTENSION_IDS", area: "bridge 集成", description: "额外认可的 Edge 扩展 ID（逗号分隔；自己打包的扩展 ID 与内置的不同时用）" },
 
   // ── 测试 ──
   { name: "DIMENSIO_TEST_ISOLATION", area: "测试", description: "测试进程标记（test-setup 设的）：数据全在临时目录、不自动续跑、不连 MCP" },
-  { name: "EDGE_SMOKE_OUT", area: "测试", description: "连 Edge 冒烟脚本的截图输出目录", default: "%TEMP%" },
   { name: "DIMENSIO_AUTO_RESUME", area: "测试", description: "测试里强制打开 M13 自动续跑" },
   { name: "NODE_TEST_CONTEXT", area: "测试", description: "node --test 自己设的；用来认出测试进程" },
 

@@ -36,9 +36,9 @@
   import { initRoute, onReachabilityChange, startReachabilityWatch } from '../lib/server.js';
   import { titleFor } from '../lib/library.svelte.js';
   import { dtHasWsFiles, wsDescriptorFrom, attachDescriptorToAgent } from '../lib/fileDrag.js';
-  import { IS_PANE, SOLO_ID, SOLO_CARD, SOLO_WS, PANE_MSG, isPaneMsg } from '../lib/solo.js';
+  import { IS_PANE, SOLO_ID, SOLO_CARD, SOLO_WS, SOLO_AGENT, SOLO_SID, SOLO_THEME, PANE_MSG, isPaneMsg } from '../lib/solo.js';
   import { isNewChatKey } from '../lib/quickChat.js';
-  import { quoteSession } from '../lib/chatQuote.js';
+  import { quoteSession, refClaudeFolder } from '../lib/chatQuote.js';
   import { dockOverlayFor } from '../lib/claudeSplit.js';
   import { t, tc } from '../lib/i18n.js';
   import { syncPluginUi } from '../lib/pluginUi.svelte.js';   // 插件界面扩展（「/」菜单、＋菜单、消息菜单、工作台标签）
@@ -74,7 +74,8 @@
   const title = $derived(SOLO_CARD
     ? CARD_TITLES[SOLO_CARD] + (cardWsName ? ' · ' + cardWsName : '')
     : session.id ? (titleFor(session.id, firstAsk) || tc('claude', '对话')) : tc('claude', '新对话'));
-  $effect(() => { document.title = title + (SOLO_CARD ? '' : ' · Claude'); });
+  const CARD_AGENT = { codex: 'Codex', agy: 'Antigravity', dimensio: 'dimensio' };
+  $effect(() => { document.title = title + (SOLO_CARD ? (CARD_AGENT[SOLO_AGENT] ? ' · ' + CARD_AGENT[SOLO_AGENT] : '') : ' · Claude'); });
 
   // 这一格的宽度（决定工作台盖着还是挤开）。同 ClaudePage：自己挂 ResizeObserver，不靠 bind:clientWidth。
   function measureW(node) {
@@ -96,6 +97,8 @@
       if (d.id !== session.id) openSession(d.id).catch(() => {});
     } else if (d.t === 'quote' && d.id) {
       quoteSession({ id: d.id, title: d.title || '' });   // 宿主侧栏把一条会话拖到了这一格的输入栏上
+    } else if (d.t === 'folder' && d.path) {
+      refClaudeFolder({ path: d.path, name: d.name || '' });   // 宿主侧栏把工作空间拖到了这一格的输入栏上
     } else if (d.t === 'away') {
       window.dispatchEvent(new Event('bridge-pane-away'));   // 宿主那边被按下了：收起本格的弹层
     } else if (d.t === 'new') {
@@ -211,7 +214,7 @@
       if (me.kind === 'none') { state = 'login'; return; }
       if (SOLO_CARD) {
         if (SOLO_CARD === 'tasks' && SOLO_ID) { try { await openSession(SOLO_ID); } catch {} }
-        openDock(SOLO_CARD);
+        if (SOLO_AGENT === 'claude') openDock(SOLO_CARD);   // 别家的卡由 AgentCardWindow 自己摆
         state = 'ready';
         return;
       }
@@ -224,9 +227,14 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="solo-root" class:pane={IS_PANE} class:row={sideDock && dock.open && !overlay} use:measureW
+<div class="solo-root cc-tone" class:pane={IS_PANE} class:row={sideDock && dock.open && !overlay} use:measureW
   onpointerdowncapture={claimFocus} onfocusincapture={claimFocus}>
-  {#if state === 'ready' && SOLO_CARD}
+  {#if state === 'ready' && SOLO_CARD && SOLO_AGENT !== 'claude'}
+    <!-- Codex / Antigravity / dimensio 工作区拖出来的卡：按需加载（带着各家的皮与令牌，对话窗用不着） -->
+    {#await import('./dock/AgentCardWindow.svelte') then m}
+      <m.default agent={SOLO_AGENT} card={SOLO_CARD} ws={SOLO_WS} sid={SOLO_SID} theme={SOLO_THEME} />
+    {/await}
+  {:else if state === 'ready' && SOLO_CARD}
     <ClaudeDock wide card={SOLO_CARD} />
   {:else if state === 'ready'}
     <!-- 顶栏挂在根上（这一格 / 这扇窗的右上角），同 ClaudePage：工作台展开时工具开关就在卡片上方那条带里 -->
@@ -324,8 +332,9 @@
   .chips-slot.foot { opacity: 1; transform: translateY(0); pointer-events: auto; }
   .chips-slot::before { content: ''; position: absolute; left: -8px; right: -8px; top: -26px; bottom: -4px;
     background: linear-gradient(to bottom, transparent 0, var(--bg) 26px); pointer-events: none; z-index: -1; }
-  .band-slot { position: relative; max-width: 760px; margin: 0 auto; pointer-events: auto; background: var(--bg); border-radius: 10px; }
+  /* 同 ClaudeStage：横条根自带的进出场过渡连同 6px 下外边距一起长缩，flow-root 把外边距收进不透明的槽里 */
+  .band-slot { position: relative; display: flow-root; max-width: 760px; margin: 0 auto; pointer-events: auto; background: var(--bg); border-radius: 10px; }
+  .band-slot > :global(*) { margin-bottom: 6px; }
   .band-slot:not(:has(:global(*))) { display: none; }
-  .chips-slot + .band-slot { margin-top: 6px; }
   .mid { flex: 1; display: grid; place-items: center; padding: 24px; color: var(--muted); font-size: 14px; }
 </style>

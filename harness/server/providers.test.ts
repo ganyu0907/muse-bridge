@@ -300,7 +300,7 @@ test("catalog capability prevents text-only Qwen models from receiving images", 
   const flash = createOpenAIAdapter({ provider: "qwen", apiKey: "test", model: "qwen3.7-flash" });
   assert.equal(plus.capabilities.image, true);
   assert.equal(max.capabilities.image, false);
-  assert.equal(flash.capabilities.image, false);
+  assert.equal(flash.capabilities.image, true);   // 3.7 Flash 能看图（2026-12-02 百炼实测）
 });
 
 test("Kimi adapter maps efforts, replays reasoning, and takes catalog limits", async () => {
@@ -357,7 +357,7 @@ test("Kimi adapter maps efforts, replays reasoning, and takes catalog limits", a
   }
 });
 
-test("non-Kimi OpenAI-compatible vendors still drop thinking blocks from replay", async () => {
+test("OpenAI-compatible vendors without a replay rule still drop thinking blocks", async () => {
   const originalFetch = globalThis.fetch;
   let body: any;
   globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
@@ -365,8 +365,9 @@ test("non-Kimi OpenAI-compatible vendors still drop thinking blocks from replay"
     return response([{ choices: [{ delta: {}, finish_reason: "stop" }] }, "[DONE]"]);
   }) as typeof fetch;
   try {
+    // Qwen 系现在按实测回传（工具续轮只认 reasoning_content）；GLM-5.2 没有回传规则
     await drain(createOpenAIAdapter({
-      provider: "openai", apiKey: "test", model: "deepseek-flash", baseUrl: "https://openai.test/v1",
+      provider: "zhipu", apiKey: "test", model: "glm-5.2", baseUrl: "https://zhipu.test/v4",
     }), turn);
   } finally {
     globalThis.fetch = originalFetch;
@@ -375,51 +376,44 @@ test("non-Kimi OpenAI-compatible vendors still drop thinking blocks from replay"
   assert.equal("reasoning_content" in assistant, false);
 });
 
-test("local llama.cpp: effort 走 chat_template_kwargs，不是顶层 reasoning_effort", async () => {
+// DeepSeek：思考模式下带工具调用的历史轮缺 reasoning_content 就 400（实测）；它只恢复得了自己在思考模式下发出的调用，
+// 会话中途开思考、从别家换过来的轮都恢复不了——所以一律带回，没有原文也带空串。
+test("DeepSeek replays reasoning_content on tool turns, empty string when the turn has no thinking", async () => {
   const originalFetch = globalThis.fetch;
   const bodies: any[] = [];
   globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
     bodies.push(JSON.parse(String(init?.body ?? "{}")));
     return response([{ choices: [{ delta: {}, finish_reason: "stop" }] }, "[DONE]"]);
   }) as typeof fetch;
-
+  const bare: Turn = {
+    ...turn,
+    messages: [
+      { role: "assistant", content: [{ t: "tool_call", id: "call-1", name: "Read", args: { path: "src/app.ts" } }] },
+      turn.messages[1],
+      { role: "assistant", content: [{ t: "text", text: "done" }] },
+    ],
+  };
   try {
-    const local = createOpenAIAdapter({
-      provider: "local",
-      apiKey: "local",
-      model: "qwen3.8-27b",
-      baseUrl: "http://127.0.0.1:8080/v1",
-    });
-    // 目录声明的限额要落到 capabilities 上，别退回 128k/16k 的扁平默认值。
-    assert.equal(local.capabilities.contextWindow, 131_072);
-    assert.equal(local.capabilities.maxOutputTokens, 32_768);
-    assert.equal(local.capabilities.image, true);
-
-    await drain(local, turn); // turn 自带 budget.thinking = "low"
-    await drain(local, { ...turn, budget: { maxOutputTokens: 1000, thinking: "max" } });
-    await drain(local, { ...turn, budget: { maxOutputTokens: 1000, thinking: "off" } });
-    await drain(local, { ...turn, budget: { maxOutputTokens: 1000, thinking: "medium" } });
-    await drain(local, { ...turn, budget: { maxOutputTokens: 1000, thinking: "high" } }); // 旧会话里存的 high
+    for (const model of ["deepseek-flash", "deepseek-v4-pro"]) {
+      const adapter = createOpenAIAdapter({ provider: "openai", apiKey: "test", model, baseUrl: "https://deepseek.test" });
+      await drain(adapter, turn);
+      await drain(adapter, bare);
+    }
   } finally {
     globalThis.fetch = originalFetch;
   }
-
-  // R4（#40）：按本机模板的真实档位——max/high→xhigh；off 走 enable_thinking:false，不发 none
-  //（模板对 none raise_exception，整个请求被拒）。模板本身的对照见 local-effort-contract.test.ts。
-  assert.equal(bodies[0].chat_template_kwargs.reasoning_effort, "low");
-  assert.equal(bodies[1].chat_template_kwargs.reasoning_effort, "xhigh");
-  assert.deepEqual(bodies[2].chat_template_kwargs, { enable_thinking: false });
-  assert.equal(bodies[3].chat_template_kwargs.reasoning_effort, "medium");
-  assert.equal(bodies[4].chat_template_kwargs.reasoning_effort, "xhigh");
-
-  for (const body of bodies) {
-    // 顶层字段会被 llama-server 静默忽略——发出去等于档位失效且不报错，
-    // 所以这里明确锁死「不许走顶层」。
-    assert.equal("reasoning_effort" in body, false);
-    assert.equal("thinking" in body, false);
-    assert.equal("enable_thinking" in body, false);
+  for (const i of [0, 2]) {
+    assert.equal(bodies[i].messages.find((m: any) => m.role === "assistant").reasoning_content, "reasoning");
+  }
+  for (const i of [1, 3]) {
+    const assistants = bodies[i].messages.filter((m: any) => m.role === "assistant");
+    assert.equal(assistants[0].reasoning_content, "", "工具轮没有思考原文也带空串");
+    assert.equal("reasoning_content" in assistants[1], false, "纯文本轮不带");
   }
 });
+
+// 本机 llama.cpp / Strata 的档位写法（chat_template_kwargs）12-04 起由 bridge 插件「本机模型」按型号登记、dimensio 按档位表发：
+// 见 legacy-local.test.ts「请求头……档位按插件的档位表写进 chat_template_kwargs」。
 
 // 2026-09-10 新增的三家型号：DeepSeek V4.1-Flash（`deepseek-flash`，low 成了真档位 +
 // 原生视觉）、GLM-5.3 系列（恒思考，thinking.type 只收 enabled）、Qwen3.8（图+视频）。

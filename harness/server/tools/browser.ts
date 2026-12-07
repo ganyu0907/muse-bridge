@@ -4,13 +4,11 @@ import type { AgentEvent } from "../agent/events.ts";
 import type { Tool, ToolContext, ToolRunResult } from "./types.ts";
 import { ok, fail } from "./types.ts";
 import {
-  getSharedBrowser,
-  existingSharedBrowser,
-  closeAllBrowserSessions,
-  attachSharedBrowser,
-  attachEdgeBrowser,
-  claimBrowser,
-  releaseBrowser,
+  getBrowser,
+  existingBrowser,
+  closeBrowser,
+  attachBrowser,
+  browserIsolated,
   noBrowserMessage,
   VIEWPORT_PRESETS,
   SETTLE_MAX_MS,
@@ -34,18 +32,20 @@ import {
   type PageState,
 } from "../browser-verify.ts";
 import { latestService } from "../services.ts";
-import { describeImage, visionConfigured, visionModel } from "../vision.ts";
 import { controlPlanePortBlock, controlPlaneUrlBlock } from "../control-plane.ts";
 import { fileUrlBlock } from "../sandbox.ts";
-import { imageDimensions, screenshotEvent } from "../image-assets.ts";
-import { browserKindLabel, edgeHub, edgeLink, EDGE_EXTENSION_DIR } from "../edge-link.ts";
+import { imageDimensions } from "../image-assets.ts";
+import { sharedBrowser } from "../bridge-runtime.ts";
+import { shotResult } from "./browser/shot-report.ts";
+import { sharedBrowserStep } from "./browser/shared.ts";
 import { tenantMode } from "../tenant.ts";
 import { browserAvailable } from "../headless.ts";
 import { redactOutput } from "../redact.ts";
 import { WEB_CONTENT_NOTE } from "./untrusted.ts";
 
-// The Browser tool: drive the shared headless browser — navigate (any URL,
-// including apps started with Preview), click/type/scroll/hover, emulate
+// The Browser tool: drive THIS conversation's browser (cdp.ts getBrowser: one per
+// session — its own tabs inside one shared headless browser process) — navigate
+// (any URL, including apps started with Preview), click/type/scroll/hover, emulate
 // viewports, read the browser-side console, and screenshot the CURRENT state.
 // Page reading lives in ReadPage, JS evaluation in Eval, request auditing in
 // Network — all four operate on this same browser, so state persists.
@@ -54,11 +54,14 @@ import { WEB_CONTENT_NOTE } from "./untrusted.ts";
 // 见 browser-verify.ts）、expect / wait_for / batch / screenshot_after、截图坐标帧换算、find / set_value / page_text /
 // upload / reload、长按 / 拖拽 / 双指、修饰键点击、横向与按元素滚动、原生对话框自动应答、页面新开的标签自动跟过去、
 // 面板有没有人在看。
+//
+// 嵌在 bridge 里跑时（bridge-runtime.ts 的 sharedBrowser）每一步转给 bridge 的共享浏览器（browser/shared.ts），与 bridge 工作台的
+// 浏览器面板同一个实例；控制面 / file:// 拦截、"/path" 解析、upload 的沙箱路径解析仍在本地先做，batch 仍在本地逐步跑。
 
 // Resolve a navigate target: full http(s) URL, or a "/path" against THIS
 // session's most recently started Preview service (an unscoped pick would send
 // one session's Browser at another session's dev server).
-function resolveUrl(raw: string, owner: string): string {
+export function resolveUrl(raw: string, owner: string): string {
   if (/^(https?|file):\/\//i.test(raw)) return raw;
   if (raw.startsWith("/")) {
     const s = latestService(owner);
@@ -136,7 +139,6 @@ function watchPopups(page: CdpSession, action: string): () => Promise<string> {
 
 // 用户此刻看不看得到这个浏览器（对齐 bridge 的 viewerReport）：要用户在里面动手（登录、过验证、确认）之前先确认他看得见。
 async function viewerReport(page: CdpSession): Promise<string> {
-  if (page.edge) return `This is the user's own ${browserKindLabel(page.edgeKind)} window — they see it on their screen.`;
   const list = page.viewerList();
   const native = list.filter((v) => v.kind === "native").length;
   const streams = list.filter((v) => v.kind === "stream").length;
@@ -154,7 +156,8 @@ async function viewerReport(page: CdpSession): Promise<string> {
     : "";
   return (
     `${unseen}Nobody is watching the Browser panel: the user cannot see this browser and does not know what you do in it. ` +
-    "Before asking them to act in it (sign in, solve a verification, confirm), ask them to open the browser card in dimensio's workspace panel; " +
+    "Before asking them to act in it (sign in, solve a verification, confirm), ask them to open the browser card in dimensio's workspace panel " +
+    "while this conversation is the one on screen (each conversation's panel shows its own browser); " +
     "always say in your reply what you found or did there."
   );
 }
@@ -200,67 +203,9 @@ async function captureAndReport(page: CdpSession, question: string, ctx: ToolCon
   } catch (e) {
     return fail("browser screenshot", `Could not capture the page: ${(e as Error).message}`);
   }
-  const png = captured.png;
-  const url = page.url;
   const framing = describeShot(captured, opts, page);
   const scope = framing.what === "viewport" ? "" : ` (${framing.what})`;
-  // R12（二）：给界面的截图存成会话资产、事件只带 id（不再把 base64 塞进事件流）
-  const shot = (verdict?: string) => screenshotEvent(ctx.ownerId, png, "image/png", url, verdict);
-
-  if (ctx.agentSeesImages) {
-    const q = question ? `You wanted to verify: "${question}". ` : "";
-    return {
-      ok: true,
-      summary: `screenshot ${url}${scope}`,
-      content: [
-        {
-          t: "text",
-          text: `Captured ${url}${framing.text} ${q}The screenshot is attached below — look at it and judge for yourself. The user sees the same image.`,
-        },
-      ],
-      feedback: [{ t: "image", mime: "image/png", data: png.toString("base64") }],
-      events: [shot()],
-    };
-  }
-
-  if (!question || !visionConfigured()) {
-    const note = !question
-      ? `Captured ${url}${framing.text} No question was asked, so no visual verdict. The user can see the image. For a text verdict, pass question:"…".`
-      : `Captured ${url}${framing.text} But no vision model is configured (set VISION_API_KEY), so I cannot give a visual verdict. The user can see the image.`;
-    return {
-      ok: true,
-      summary: `screenshot${scope}${question ? " (no vision model)" : ""}`,
-      content: [{ t: "text", text: note }],
-      events: [shot()],
-    };
-  }
-
-  try {
-    const verdict = await describeImage(png, question);
-    return {
-      ok: true,
-      summary: `screenshot verdict (${verdict.model})`,
-      content: [
-        {
-          t: "text",
-          text: `Visual check of ${url} via ${verdict.model}${framing.text}\n\nQ: ${question}\n\nA: ${verdict.text}\n\n(A multimodal model's reading of the screenshot — the user sees the same image.)`,
-        },
-      ],
-      events: [shot(verdict.text)],
-    };
-  } catch (e) {
-    return {
-      ok: false,
-      summary: "screenshot (vision failed)",
-      content: [
-        {
-          t: "text",
-          text: `Captured ${url}${framing.text} But the vision model (${visionModel()}) failed: ${(e as Error).message}\nThe screenshot is shown to the user, but I could not get an automated visual verdict.`,
-        },
-      ],
-      events: [shot()],
-    };
-  }
+  return shotResult(captured.png, page.url, framing.text, scope, question, ctx);
 }
 
 // "ctrl+shift" → CDP 修饰位（Alt 1 / Ctrl 2 / Meta 4 / Shift 8）；空 = 0，认不出 = null。
@@ -276,7 +221,7 @@ export function modifierBits(spec: unknown): number | null {
 }
 
 const ACTIONS = [
-  "navigate", "attach", "edge", "back", "forward", "reload", "tabs", "tab_new", "tab_switch", "tab_close",
+  "navigate", "attach", "back", "forward", "reload", "tabs", "tab_new", "tab_switch", "tab_close",
   "click", "type", "key", "scroll", "hover", "long_press", "drag", "pinch", "set_value", "upload",
   "find", "page_text", "resize", "dprprobe", "console", "screenshot", "wait_for", "close", "batch",
 ];
@@ -286,7 +231,7 @@ const ACTING = new Set([
   "tab_new", "tab_switch", "set_value", "upload", "resize",
 ]);
 // 标签管理类动作自己处理 tab 参数；其余动作带了 tab = 先把那个标签切到前台
-const TAB_OPS = new Set(["tabs", "tab_new", "tab_switch", "tab_select", "tab_close", "close", "attach", "edge"]);
+const TAB_OPS = new Set(["tabs", "tab_new", "tab_switch", "tab_select", "tab_close", "close", "attach"]);
 
 const expectSchema = {
   type: "object" as const,
@@ -305,7 +250,7 @@ const expectSchema = {
 
 // 单步参数（batch 的每一步与顶层同一套）
 const STEP_PROPS = {
-  url: { type: "string" as const, description: "For navigate / tab_new / edge: full http(s)/file URL, or a \"/path\" on the running Preview server." },
+  url: { type: "string" as const, description: "For navigate / tab_new: full http(s)/file URL, or a \"/path\" on the running Preview server." },
   tab: {
     type: "string" as const,
     description:
@@ -313,13 +258,6 @@ const STEP_PROPS = {
   },
   port: { type: "integer" as const, description: "For attach: the app's DevTools port (its --remote-debugging-port value)." },
   target: { type: "string" as const, description: "For attach: pick the window whose title/URL contains this substring (when the app has several)." },
-  browser: {
-    type: "string" as const,
-    enum: ["edge", "chrome"],
-    description:
-      "For edge: WHICH of the user's own browsers to take over — \"edge\" (Microsoft Edge) or \"chrome\" (Google Chrome). " +
-      "Required when the extension is connected in both; follow the user's wording (\"my Chrome\" → chrome).",
-  },
   ref: {
     type: "integer" as const,
     description:
@@ -386,9 +324,12 @@ export const browserTool: Tool = {
   def: {
     name: "Browser",
     description:
-      "Drive a real (headless) browser. ONE shared browser persists across calls — the page you navigated " +
-      "to, clicked, and typed into stays put; ReadPage/Eval/Network operate on this same page. The user watches it live in " +
-      "dimensio's Browser panel and can take over. Sign-ins made in the built-in browser persist across sessions and belong to " +
+      "Drive a real (headless) browser. This conversation has its OWN browser that persists across calls — the page you " +
+      "navigated to, clicked, and typed into stays put; ReadPage/Eval/Network operate on this same page. Other conversations " +
+      "running at the same time have their own tabs and viewport, so they never move your page (sub-agents you start share " +
+      "yours). Do not assume it is fresh: tabs you opened earlier in this conversation are still there. The user watches it live in " +
+      "dimensio's Browser panel and can take over. Site sign-ins are shared with the user's other conversations unless they " +
+      "turned on isolated storage for this one; sign-ins in the built-in browser persist across sessions and belong to " +
       "the user: never sign out or change their credentials. Actions:\n" +
       "• navigate — go to a full http(s)/file URL, or a \"/path\" on the running Preview server; returns once the page has loaded and settled, and says whether the user can see the browser right now. Also: back | forward | reload.\n" +
       "• tabs — list open tabs (1-based index + title + URL; → marks the current one) and whether the user is watching.\n" +
@@ -397,19 +338,13 @@ export const browserTool: Tool = {
       "• tab_switch — make another tab current (`tab`: 1-based index or targetId). Use it to work across pages — " +
       "e.g. a reference site in one tab and your own app in another, switching to compare. Any other action also takes `tab` " +
       "(switches first). When a click opens a popup / target=_blank link, the tool switches to the new tab and says so.\n" +
-      "• tab_close — close a tab (`tab`, default = current). Closing the LAST tab shuts the whole browser down.\n" +
-      "• attach — retarget every browser tool (this one plus ReadPage/Eval/Network) at an ALREADY-RUNNING " +
+      "• tab_close — close a tab (`tab`, default = current). Closing the LAST tab closes this conversation's browser.\n" +
+      "• attach — retarget this conversation's browser tools (this one plus ReadPage/Eval/Network) at an ALREADY-RUNNING " +
       "Chromium-based app that exposes a DevTools port: an Electron desktop app or packaged exe launched with " +
       "--remote-debugging-port=<port>, or any headful Chrome. Pass `port`; optional target:\"substring\" picks " +
       "a window by title/URL when several exist. close then DETACHES without quitting the app.\n" +
-      "• edge — switch every browser tool to the USER'S OWN browser — Microsoft Edge or Google Chrome, picked with " +
-      "`browser` (through the dimensio extension): " +
-      "their real logged-in sessions, cookies and extensions. You only ever work in tabs of the \"dimensio\" tab group " +
-      "(the user drags tabs in to share them, out to take them back); optional `url` opens there. The user sees a glow " +
-      "and your pointer on that page and can stop you. Use it ONLY when the task needs the user's real browser (their " +
-      "accounts, a site they are logged into) or they ask for it — previews and verification stay on the built-in " +
-      "browser. There, before anything outward-facing or irreversible (send, post, submit, purchase, delete, change " +
-      "settings) AskUserQuestion first. close detaches and leaves the tabs open for the user.\n" +
+      "• The USER'S OWN logged-in Edge / Chrome is not this tool: use DeviceBrowser with browser:<id|name> (Web Bridge, " +
+      "on their computer) — DeviceBrowser(action:\"browsers\") lists the browsers connected there.\n" +
       "• click — click by `ref` (from ReadPage / find — most reliable), by visible `text`, or by `x`/`y` (pixels of the last screenshot). " +
       "Optional: button:\"right\", double:true, modifiers:\"ctrl\"|\"shift\"|…, force:true (click a covered ref anyway).\n" +
       "• type — focus a target (`ref` or CSS `selector`; omit to use current focus) and type `text` into it; the field is read back.\n" +
@@ -443,7 +378,7 @@ export const browserTool: Tool = {
       "or a rectangle with clip:{x,y,width,height}. A full-viewport screenshot becomes the coordinate basis for x,y. If you can see images it is handed back to you to " +
       "judge; otherwise ask a specific `question` and a vision model returns a text verdict.\n" +
       "• wait_for — wait for expect:{…} to hold (or just ms) without acting.\n" +
-      "• close — shut the browser down (a later action relaunches it fresh).\n" +
+      "• close — close this conversation's browser (all its tabs; a later action opens it again on a blank page).\n" +
       VERIFY_DESC +
       "\nTypical loop: navigate → ReadPage / find → click/type (by ref) with expect → Eval to assert DOM state → screenshot to " +
       "verify visually. Prefer Eval/ReadPage assertions over screenshots for functional checks — cheaper and exact.",
@@ -471,10 +406,7 @@ export const browserTool: Tool = {
   },
   async run(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolRunResult> {
     const action = String(args.action ?? "").trim();
-    // One session drives the browser at a time (see claimBrowser).
-    const owner = ctx.ownerId ?? "";
-    const denied = claimBrowser(owner);
-    if (denied) return fail(`browser ${action || "?"}`, denied);
+    // 每个会话自己的浏览器（cdp.ts getBrowser，按 ctx.ownerId）：几个会话并发用浏览器不再互相拒绝
     if (action === "batch") return runBatch(args.actions, ctx);
     return runStep(args, ctx);
   },
@@ -536,6 +468,8 @@ function keepLastShots(events: AgentEvent[]): AgentEvent[] | undefined {
 
 // 单步：动作本身 → 通用收尾（expect → screenshot_after → 标签角标 → 对话框回报）
 async function runStep(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolRunResult> {
+  // 共享浏览器：收尾（expect、screenshot_after、标签角标、对话框回报）由 bridge 那边的动作层做
+  if (sharedBrowser()) return sharedBrowserStep(args, ctx);
   const action = String(args.action ?? "").trim();
   let result: ToolRunResult;
   let changedNow: boolean | null = null;
@@ -547,7 +481,7 @@ async function runStep(args: Record<string, unknown>, ctx: ToolContext): Promise
   } catch (e) {
     result = fail(`browser ${action}`, `${action} failed: ${(e as Error).message}`);
   }
-  const live = existingSharedBrowser();
+  const live = existingBrowser(ctx.ownerId ?? "");
   try {
     if (result.ok && live && ACTING.has(action) && hasExpect(args.expect)) {
       const miss = await waitExpect(live, args.expect, { timeoutMs: Number(args.expect_timeout_ms) || 3000, changedNow });
@@ -591,7 +525,7 @@ function lastText(r: ToolRunResult): { t: "text"; text: string } | undefined {
 }
 
 function browserEvent(page: CdpSession): AgentEvent {
-  return { e: "browser", url: page.url, ...(page.edge ? { edge: true } : {}) };
+  return { e: "browser", url: page.url };
 }
 
 // 动作后的比对结论拼进结果
@@ -610,31 +544,22 @@ async function act(action: string, args: Record<string, unknown>, ctx: ToolConte
   const verify = args.verify !== false;
 
   if (action === "close") {
-    releaseBrowser(owner);
-    const cur = existingSharedBrowser();
-    if (!cur) return ok("browser already closed", "No browser was running.");
+    const cur = existingBrowser(owner);
+    if (!cur) return ok("browser already closed", "This conversation had no browser open.");
     const wasAttached = cur.attached;
-    const wasEdge = cur.edge;
-    const edgeName = browserKindLabel(cur.edgeKind);
-    closeAllBrowserSessions();
-    if (wasEdge) {
-      return ok(
-        `detached from ${edgeName}`,
-        `Detached from the user's ${edgeName} — the dimensio tab group stays open for them. The next Browser/ReadPage/Eval/Network call uses the built-in browser again.`,
-      );
-    }
+    void closeBrowser(owner); // 状态当场清掉，标签与宿主的收尾在后台跑
     return ok(
       wasAttached ? "detached" : "browser closed",
       wasAttached
         ? "Detached from the app — the app itself keeps running. The next Browser/ReadPage/Eval/Network call targets a fresh headless browser."
-        : "Browser closed. Any Browser/ReadPage/Eval/Network call will relaunch it fresh.",
+        : "Closed this conversation's browser (all its tabs). Any Browser/ReadPage/Eval/Network call will open it again fresh.",
     );
   }
 
   // 租户实例（多用户服务端上每个用户一个 harness，见 tenant.ts）：不许挂到本机任意调试端口（那可能是管理员的
-  // 浏览器 / 桌面壳），也不许接用户的 Edge（那是主机主人的真实登录态）。
-  if ((action === "attach" || action === "edge") && tenantMode()) {
-    return fail(`browser ${action}`, "Not available on this server: Browser(attach) and Browser(edge) are disabled for multi-user accounts. Use Browser(navigate) with the built-in headless browser instead.");
+  // 浏览器 / 桌面壳）。
+  if (action === "attach" && tenantMode()) {
+    return fail(`browser ${action}`, "Not available on this server: Browser(attach) is disabled for multi-user accounts. Use Browser(navigate) with the built-in headless browser instead.");
   }
 
   if (action === "attach") {
@@ -647,7 +572,7 @@ async function act(action: string, args: Record<string, unknown>, ctx: ToolConte
     if (blocked) return fail("browser attach", blocked);
     try {
       const filter = typeof args.target === "string" && args.target.trim() ? args.target.trim() : undefined;
-      const { session, picked, pages } = await attachSharedBrowser(port, filter);
+      const { session, picked, pages } = await attachBrowser(owner, port, filter);
       const multi = pages > 1 ? ` (${pages} page targets — pass target:"<title/url substring>" to pick another)` : "";
       return {
         ok: true,
@@ -657,7 +582,7 @@ async function act(action: string, args: Record<string, unknown>, ctx: ToolConte
             t: "text",
             text:
               `Attached to ${picked} via DevTools port ${port}${multi}.\n` +
-              `ReadPage / Browser(click|type|key|scroll|hover|screenshot|console) / Eval / Network now drive this app window. ` +
+              `In this conversation, ReadPage / Browser(click|type|key|scroll|hover|screenshot|console) / Eval / Network now drive this app window. ` +
               `Browser(close) detaches without quitting the app.`,
           },
         ],
@@ -673,81 +598,12 @@ async function act(action: string, args: Record<string, unknown>, ctx: ToolConte
   }
 
   if (action === "edge") {
-    // Edge 和 Chrome 可以同时连着扩展：`browser` 指定接哪一个；没指定且只连了一个就用它，两个都连着就让模型说清楚
-    const want = String(args.browser ?? "").trim().toLowerCase();
-    const live = edgeHub().connectedLinks();
-    const liveNames = live.map((l) => `${l.kind} (${l.label})`).join(", ");
-    const setup = (kind: string) => {
-      const scheme = kind === "chrome" ? "chrome://extensions" : "edge://extensions";
-      return (
-        `Tell the user how to set it up: in ${browserKindLabel(kind)} open ${scheme}, turn on Developer mode, "Load unpacked" and pick the folder ${EDGE_EXTENSION_DIR} ` +
-        "(already installed? click the extension's toolbar icon — it shows why it isn't connected). Then try again."
-      );
-    };
-    if (want && want !== "edge" && want !== "chrome") {
-      return fail("browser edge", `Unknown browser "${want}". Use browser:"edge" or browser:"chrome".`);
-    }
-    const link = want ? edgeLink(want) : live.length === 1 ? live[0] : null;
-    if (!want && live.length > 1) {
-      return fail(
-        "browser edge",
-        `The dimensio extension is connected in more than one of the user's browsers: ${liveNames}. ` +
-          'Pass browser:"edge" or browser:"chrome" — the one the user meant (ask them if it is unclear).',
-      );
-    }
-    if (!link?.connected) {
-      const name = browserKindLabel(want || "edge");
-      return fail(
-        "browser edge",
-        (want
-          ? `The user's ${name} is not connected: the dimensio extension there is not installed, not enabled, or cannot reach dimensio. `
-          : "None of the user's browsers is connected: the dimensio extension is not installed, not enabled, or cannot reach dimensio. ") +
-          (live.length ? `Connected right now: ${liveNames}. ` : "") +
-          setup(want || "edge"),
-      );
-    }
-    const raw = String(args.url ?? "").trim();
-    let url = "";
-    if (raw) {
-      try {
-        url = resolveUrl(raw, ctx.ownerId ?? "");
-      } catch (e) {
-        return fail("browser edge", (e as Error).message);
-      }
-      const blocked = controlPlaneUrlBlock(url) ?? fileUrlBlock(url, ctx.sandbox);
-      if (blocked) return fail("browser edge", blocked);
-    }
-    try {
-      const { session, created } = await attachEdgeBrowser(url || undefined, link.kind);
-      const name = browserKindLabel(link.kind);
-      const where = created
-        ? `opened a new tab in a "dimensio" tab group (the group was empty — if the user meant a page they already have open, ask them to drag that tab into the group)`
-        : `took over the "dimensio" tab group`;
-      const others = live.filter((l) => l !== link).map((l) => l.label);
-      return {
-        ok: true,
-        summary: `connected to ${name}`,
-        content: [
-          {
-            t: "text",
-            text:
-              `Connected to the user's ${name} (${link.label}) and ${where}. Current tab: ${await pageStamp(session)}\n\n` +
-              `${formatTabs(session)}\n\n` +
-              `ReadPage / Browser(navigate|click|type|key|scroll|screenshot|tabs|tab_new) / Eval / Network now act on the user's real, logged-in ${name}. ` +
-              (others.length ? `(Also connected but NOT in use: ${others.join(", ")}.) ` : "") +
-              "Stay inside this tab group, ask before outward-facing or irreversible actions, and Browser(close) when done (the tabs stay for the user). " +
-              "Call Browser(edge) once and wait for it — don't batch other browser calls in parallel with it.",
-          },
-        ],
-        events: [{ e: "browser", url: session.url, edge: true }],
-      };
-    } catch (e) {
-      return fail("browser edge", `Could not take over the ${browserKindLabel(link.kind)} tab group: ${(e as Error).message}`);
-    }
+    // 旧的 dimensio Edge 扩展已下线（老会话历史里还有这个调用）
+    return fail("browser edge", "Browser(edge) is gone. The user's own logged-in Edge / Chrome is driven with DeviceBrowser — DeviceBrowser(action:\"browsers\") lists the browsers connected through Web Bridge on their computer, then pass browser:<id|name> on every call.");
   }
 
   if (action === "console") {
-    const page = existingSharedBrowser();
+    const page = existingBrowser(owner);
     if (!page) return fail("browser console", noBrowserMessage());
     const n = Math.max(1, Math.min(400, Number(args.lines ?? 100)));
     let all = page.consoleEntries();
@@ -763,7 +619,7 @@ async function act(action: string, args: Record<string, unknown>, ctx: ToolConte
   }
 
   if (action === "wait_for") {
-    const page = existingSharedBrowser();
+    const page = existingBrowser(owner);
     if (!page) return fail("browser wait_for", noBrowserMessage());
     if (hasExpect(args.expect)) {
       const t0 = Date.now();
@@ -794,16 +650,16 @@ async function act(action: string, args: Record<string, unknown>, ctx: ToolConte
 
   // Everything below needs a live browser (navigate / tab_new create one; resize may start a blank page first).
   let page: CdpSession;
-  const wasDead = !existingSharedBrowser();
+  const wasDead = !existingBrowser(owner);
   let launchedNote = "";
   try {
     if (action === "navigate" || action === "tab_new") {
-      page = await getSharedBrowser();
+      page = await getBrowser(owner);
     } else {
-      const existing = existingSharedBrowser();
-      if (!existing && action === "resize" && !noBrowserMessage().includes("ended")) {
+      const existing = existingBrowser(owner);
+      if (!existing && action === "resize") {
         // 先定尺寸再开页面是最自然的顺序：先起一个空白页，视口随实例保留到之后的 navigate
-        page = await getSharedBrowser();
+        page = await getBrowser(owner);
         launchedNote = "\n(The browser was not running — started it on a blank page; the next navigate keeps this viewport.)";
       } else if (!existing) {
         return fail(`browser ${action}`, noBrowserMessage());
@@ -833,6 +689,9 @@ async function act(action: string, args: Record<string, unknown>, ctx: ToolConte
       const doc = [...page.networkEntries()].reverse().find((e) => e.t >= t0 && e.resourceType === "Document");
       const warn = nav.errorText ? `\n⚠ Load failed: ${nav.errorText}` : doc?.status && doc.status >= 400 ? `\n⚠ The server answered ${doc.status}` : "";
       const slow = nav.settled ? "" : " — the page is still changing (animation / polling), returned early";
+      const iso = wasDead && browserIsolated(owner)
+        ? "\n(Isolated storage is on for this conversation: an empty profile — no sign-ins from the user's other conversations, and it is wiped when closed.)"
+        : "";
       return {
         ok: !nav.errorText,
         summary: `→ ${url}`,
@@ -840,7 +699,7 @@ async function act(action: string, args: Record<string, unknown>, ctx: ToolConte
           {
             t: "text",
             text:
-              `Browser is now at ${await pageStamp(page)} (${(nav.ms / 1000).toFixed(1)} s${slow}).${warn}\n${await viewerReport(page)}\n` +
+              `Browser is now at ${await pageStamp(page)} (${(nav.ms / 1000).toFixed(1)} s${slow}).${warn}${iso}\n${await viewerReport(page)}\n` +
               "Next: ReadPage (or find) to see the page structure and get clickable [refN] handles.",
           },
         ],
@@ -928,10 +787,10 @@ async function act(action: string, args: Record<string, unknown>, ctx: ToolConte
       }
       const closing = page.tabs.find((t) => t.id === id);
       await page.closeTab(id);
-      if (!existingSharedBrowser()) {
+      if (!existingBrowser(owner)) {
         return ok(
           "tab closed — browser shut down",
-          `Closed "${closing?.title || closing?.url || id}" — that was the LAST tab, so the whole browser closed (like closing a browser window). Any Browser action relaunches it fresh.`,
+          `Closed "${closing?.title || closing?.url || id}" — that was the LAST tab, so this conversation's browser closed (like closing a browser window). Any Browser action opens it again fresh.`,
         );
       }
       return {
@@ -1238,12 +1097,6 @@ async function act(action: string, args: Record<string, unknown>, ctx: ToolConte
       );
     }
     case "resize": {
-      if (page.edge) {
-        return fail(
-          "browser resize",
-          "This is the user's own Edge window — emulating another viewport would distort what they are looking at. Do viewport/responsive testing in the built-in browser (Browser close, then navigate).",
-        );
-      }
       let w: number, h: number, mobile: boolean;
       const preset = args.preset ? String(args.preset) : "";
       if (preset && VIEWPORT_PRESETS[preset]) {
@@ -1273,9 +1126,6 @@ async function act(action: string, args: Record<string, unknown>, ctx: ToolConte
       );
     }
     case "dprprobe": {
-      if (page.edge) {
-        return fail("browser dprprobe", "dprprobe reloads the page under emulation — not on the user's own Edge. Run it in the built-in browser.");
-      }
       const dpr = args.dpr != null ? Number(args.dpr) : 2;
       if (!(dpr > 1 && dpr <= 4)) {
         return fail("browser dprprobe", "dpr must be > 1 and ≤ 4 — the point is a ratio real displays use (1.25–3). DPR 1 proves nothing.");

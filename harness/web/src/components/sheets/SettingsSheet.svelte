@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { WIDE_MQ } from "../../lib/breakpoints.ts";
   // 设置：API Key / 权限规则 / 工作空间 / 访问范围 / 外观 / 连接（安卓壳、带着连接的独立页）/ 诊断。
   // 型号、思考档与运行档位都在输入框旁就地选，这里不重复（档位是每轮可能动的东西，规则是配一次的东西）。
   //
@@ -12,6 +13,7 @@
   import {
     app,
     diagnosticsAvailable,
+    hostBuiltins,
     exportDiagnostics,
     memoryOverviewAvailable,
     openMemory,
@@ -296,7 +298,7 @@
   const sha = $derived(build?.codeSha ? `${String(build.codeSha).slice(0, 7)}${build.dirty ? "*" : ""}` : "");
   const proto = $derived(app.compat?.server ?? 0);
 
-  const mq = matchMedia("(min-width: 700px)");
+  const mq = matchMedia(WIDE_MQ);
   let wide = $state(mq.matches);
   $effect(() => {
     const on = (e: MediaQueryListEvent) => (wide = e.matches);
@@ -323,8 +325,8 @@
         </Row>
       </Group>
 
-      <!-- 管理员共享的服务：Key 由管理员管，成员这里不填 -->
-      {#if !vendor.managed}
+      <!-- 管理员共享的服务：Key 由管理员管，成员这里不填。宿主的模型中心接管了自带厂商时，Key 在模型中心里配，这里也不填 -->
+      {#if !vendor.managed && !(hostBuiltins() && !vendor.custom)}
         <Section title={t("API Key")} footnote={t("Key 加密存在服务端，重启不丢，不回传浏览器。")}>
           <TextField
             type="password"

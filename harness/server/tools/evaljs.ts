@@ -1,11 +1,13 @@
 import type { Tool, ToolContext, ToolRunResult } from "./types.ts";
-import { ok, fail } from "./types.ts";
-import { existingSharedBrowser, claimBrowser, noBrowserMessage } from "../cdp.ts";
+import { ok, fail, lenientVerify, verifyIgnored } from "./types.ts";
+import { existingBrowser, noBrowserMessage } from "../cdp.ts";
 import { fileUrlBlock } from "../sandbox.ts";
 import { redactOutput } from "../redact.ts";
 import { browserAvailable } from "../headless.ts";
 import { dialogNote } from "../browser-verify.ts";
 import type { CdpSession } from "../cdp.ts";
+import { sharedBrowser } from "../bridge-runtime.ts";
+import { sharedEval } from "./browser/shared.ts";
 
 // The script may have opened a native alert/confirm (auto-answered by cdp.ts): say so at the end of the result
 function withDialog(page: CdpSession, r: ToolRunResult): ToolRunResult {
@@ -59,11 +61,10 @@ export const evalTool: Tool = {
     },
   },
   async run(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolRunResult> {
+    if (sharedBrowser()) return sharedEval(args, ctx); // 嵌在 bridge 里：在 bridge 共享浏览器的那一页上求值，证据在本地按带回的值判
     const js = String(args.js ?? "").trim();
     if (!js) return fail("eval", "Eval requires `js`.");
-    const denied = claimBrowser(ctx.ownerId ?? "");
-    if (denied) return fail("eval", denied);
-    const page = existingSharedBrowser();
+    const page = existingBrowser(ctx.ownerId ?? ""); // 这个会话自己的浏览器（cdp.ts getBrowser）
     if (!page) return fail("eval", noBrowserMessage());
     // S4（#37②）：当前页是 file:// 且过不了与 Read 同一道闸（点链接、脚本跳转绕过了导航检查）→ 不读。
     const fileBlock = fileUrlBlock(page.url, ctx.sandbox);
@@ -82,7 +83,9 @@ export const evalTool: Tool = {
       }
       // S4 出口脱敏：页面里的令牌（localStorage、接口响应…）不原样交给模型。
       rendered = redactOutput(rendered);
-      if (args.verify === true && value !== true) {
+      // 档案放松了写法契约（verifyContract=lenient）：返回的不是布尔就当普通求值交回，不打回、不记证据
+      const ignored = args.verify === true && typeof value !== "boolean" && lenientVerify(ctx) ? "the expression did not evaluate to a boolean" : "";
+      if (args.verify === true && value !== true && !ignored) {
         const shown = rendered.length > MAX_RESULT ? rendered.slice(0, MAX_RESULT) + "\n… (truncated)" : rendered;
         // V4（#56）：形态不对（不是布尔）是写法问题，不是「检查没通过」——不记成失败证据。
         if (typeof value !== "boolean") {
@@ -106,6 +109,7 @@ export const evalTool: Tool = {
         note = `\n… (result truncated at ${MAX_RESULT} chars — narrow what you return)`;
       }
       const result = ok("eval ok", `Result (at ${page.url}):\n${rendered}${note}`);
+      if (ignored) return withDialog(page, verifyIgnored(result, ignored));
       if (args.verify === true) {
         result.verification = { passed: true, detail: `Eval assertion passed at ${page.url}` };
       }

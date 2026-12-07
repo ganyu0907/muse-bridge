@@ -11,6 +11,7 @@ import type { ThinkingLevel } from "./agent/turn.ts";
 import type { SandboxAccess } from "./sandbox.ts";
 import {
   allProviders,
+  CATALOG,
   EFFORT_ORDER,
   clampEffort,
   defaultEffort,
@@ -18,9 +19,12 @@ import {
   modelSpec,
   providerBaseUrl,
 } from "./catalog.ts";
+import { isLegacyLocal, LEGACY_LOCAL_MESSAGE, legacyThinking, resolveLegacyProvider } from "./legacy-local.ts";
 import {
   customProviderKey,
   getCustomProvider,
+  hostBuiltin,
+  hostManagesBuiltins,
   isCustomProviderId,
   isSharedProvider,
   savedBuiltinProviderKey,
@@ -72,11 +76,6 @@ const envKeys: Partial<Record<ProviderId, string>> = {
   // Google Gemini via AI-Studio (generativelanguage) — a plain AIza… API key
   // sent as x-goog-api-key (no ADC/Vertex OAuth).
   gemini: process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || undefined,
-  // 本机 llama.cpp 默认不鉴权（llama-server 不带 --api-key 时直接忽略
-  // Authorization 头），但 session.ts 有「无 key 就 throw」的硬闸，所以这里给个
-  // 占位值让本机这家永远算「已配」——它本来就不需要配。真给 llama-server 开了
-  // --api-key 时用 LOCAL_API_KEY 覆盖，或在设置面板里填。
-  local: process.env.LOCAL_API_KEY || "local",
 };
 const overrideKeys: Partial<Record<ProviderId, string>> = {};
 
@@ -85,6 +84,12 @@ const overrideKeys: Partial<Record<ProviderId, string>> = {};
 // default). Used both at boot and when the user switches provider without
 // naming a model.
 function providerDefaults(p: ProviderId): { model: string; baseUrl?: string } {
+  const d = ownDefaults(p);
+  // 宿主的模型中心接管了自带厂商：地址照它给的（小米 Token Plan 集群、百炼海外区、智谱 Coding 入口都是服务上填的那个）
+  const host = hostManagesBuiltins() && !isCustomProviderId(p) ? hostBuiltin(p) : undefined;
+  return host?.baseUrl ? { ...d, baseUrl: host.baseUrl } : d;
+}
+function ownDefaults(p: ProviderId): { model: string; baseUrl?: string } {
   if (isCustomProviderId(p)) {
     const c = getCustomProvider(p);
     // 管理员共享给成员的服务：地址不进成员的配置（/api/info、/api/config 会下发）；适配器照样现读注册表里的地址
@@ -126,11 +131,6 @@ function providerDefaults(p: ProviderId): { model: string; baseUrl?: string } {
         model: process.env.GEMINI_MODEL || catalogDefaultModel("gemini"),
         baseUrl: process.env.GEMINI_BASE_URL || providerBaseUrl("gemini"),
       };
-    case "local":
-      return {
-        model: process.env.LOCAL_MODEL || catalogDefaultModel("local"),
-        baseUrl: process.env.LOCAL_BASE_URL || providerBaseUrl("local"),
-      };
     case "openai":
     default:
       return {
@@ -146,7 +146,17 @@ export function providerEndpoint(p: ProviderId): string | undefined {
   return providerDefaults(p).baseUrl;
 }
 
+// 目录里有没有这家：菜单里现在列着的，或自带适配的厂商（宿主接管后没给 Key 的厂商不进菜单，但记着它的旧会话、
+// 上次的选择照样认——只是没有 Key，发消息时会说清楚）。
+function knownProvider(id: unknown): ProviderId | undefined {
+  return allProviders().find((p) => p.id === id)?.id ?? CATALOG.find((p) => p.id === id)?.id;
+}
+
 function initialProvider(): ProviderId {
+  if (hostManagesBuiltins()) {
+    // 宿主接管：挑第一家模型中心给了 Key 的；一家都没有就落在 anthropic（没 Key，界面会提示去模型中心添加）
+    return CATALOG.find((p) => hostBuiltin(p.id))?.id ?? "anthropic";
+  }
   if (envKeys.anthropic) return "anthropic";
   if (envKeys.openai) return "openai";
   if (envKeys.qwen) return "qwen";
@@ -173,8 +183,13 @@ interface SavedConfig {
   permissionRules?: PermissionRules;
   access?: SandboxAccess;
   fast?: boolean;
+  // 设置页选的工作空间（11-13 起落盘：以前只在内存，harness 一重启就回默认工作区）。没存 = 默认
+  workspace?: string;
   // 每家上次用的型号 / 深度（切回这家时继承，维护者 10-11：「一切换 claude 就默认 sonnet4.6」）
   models?: ModelPrefs;
+  // 盘上选着的是模型中心的服务、读配置时它还没出现（见 loadSavedChoice）
+  pending?: { provider: string; model?: string; thinking?: string };
+  pendingModels?: Record<string, { model: string; thinking?: string }>;
 }
 
 type ModelPrefs = Record<string, { model: string; thinking: ThinkingLevel }>;
@@ -216,7 +231,18 @@ function loadSavedChoice(): SavedConfig | null {
   if (file.state !== "ok") return null;
   const raw = file.raw as any;
   const out: SavedConfig = {};
-  const provider = allProviders().find((p) => p.id === raw?.provider && !disabledProviders().has(p.id))?.id;
+  // 旧的本机厂商（local/<型号>）：接替它的插件服务在就换成那张卡（档位照旧本机的口径，见 legacyThinking）；
+  // 不在（bridge 启动时 plugin-providers.json 先是空表、插件还没起来）就同模型中心的服务一样记成待认领，等插件出现再换（settlePending）
+  if (isLegacyLocal(raw?.provider)) {
+    const r = resolveLegacyProvider(raw.provider as string, typeof raw.model === "string" ? raw.model : "");
+    if (!isLegacyLocal(r.provider)) {
+      raw.provider = r.provider;
+      raw.model = r.model;
+      if (EFFORT_ORDER.includes(raw?.thinking)) raw.thinking = legacyThinking(raw.thinking, modelSpec(r.provider as ProviderId, r.model)?.efforts);
+    }
+  }
+  const known = knownProvider(raw?.provider);
+  const provider = known && !disabledProviders().has(known) ? known : undefined;
   if (provider) {
     // 模型必须仍在该厂商的目录里（目录会汰换退役型号）；退位则回厂商默认。
     const model = typeof raw.model === "string" && modelSpec(provider, raw.model)
@@ -227,13 +253,48 @@ function loadSavedChoice(): SavedConfig | null {
     out.thinking = EFFORT_ORDER.includes(raw?.thinking)
       ? clampEffort(provider, model, raw.thinking)
       : defaultEffort(provider, model);
+  } else if (typeof raw?.provider === "string" && (isCustomProviderId(raw.provider) || isLegacyLocal(raw.provider)) && !disabledProviders().has(raw.provider)) {
+    // 11-13：bridge 启动时先把 plugin-providers.json 写成空表（插件还没起来），dimensio 这时读配置就认不出模型中心的服务，
+    // 以前直接退回 anthropic（没 Key、菜单里也没有），设置页「模型服务」一栏成了空的。现在记成待认领，等那家出现再换回去（settlePending）。
+    out.pending = {
+      provider: raw.provider,
+      ...(typeof raw.model === "string" ? { model: raw.model } : {}),
+      ...(typeof raw.thinking === "string" ? { thinking: raw.thinking } : {}),
+    };
   }
-  if (PERMISSION_MODES.includes(raw?.permissionMode)) out.permissionMode = raw.permissionMode;
+  // bypass 只在管理员实例认：租户实例即便盘上存着 bypass（配置被搬运等）也退回默认 auto。
+  if (PERMISSION_MODES.includes(raw?.permissionMode) && !(raw.permissionMode === "bypass" && tenantMode())) {
+    out.permissionMode = raw.permissionMode;
+  }
   if (raw?.permissionRules && typeof raw.permissionRules === "object") out.permissionRules = cleanRules(raw.permissionRules);
   if (raw?.access === "workspace" || raw?.access === "full") out.access = raw.access;
   if (typeof raw?.fast === "boolean") out.fast = raw.fast;
+  if (typeof raw?.workspace === "string" && raw.workspace.trim()) {
+    // 文件夹被删了 / 租户越界：静默回默认（绝不因此起不来）
+    try {
+      const abs = path.resolve(raw.workspace.trim());
+      if (statSync(abs).isDirectory()) {
+        assertInTenant(abs, "工作区");
+        out.workspace = abs;
+      }
+    } catch {
+      /* 回默认工作区 */
+    }
+  }
   out.models = cleanPrefs(raw?.models);
+  out.pendingModels = pendingPrefs(raw?.models);
   if (out.provider && out.model) out.models[out.provider] = { model: out.model, thinking: out.thinking! };
+  return out;
+}
+
+// 同上：模型中心的服务此刻还没出现，它们「上次用的型号」先原样留着（写盘照带，出现后再并进 modelPrefs）
+function pendingPrefs(v: unknown): Record<string, { model: string; thinking?: string }> {
+  const out: Record<string, { model: string; thinking?: string }> = {};
+  if (!v || typeof v !== "object" || Array.isArray(v)) return out;
+  for (const [p, pref] of Object.entries(v as Record<string, any>)) {
+    if (!(isCustomProviderId(p) || isLegacyLocal(p)) || knownProvider(p) || typeof pref?.model !== "string") continue;
+    out[p] = { model: pref.model, ...(typeof pref.thinking === "string" ? { thinking: pref.thinking } : {}) };
+  }
   return out;
 }
 
@@ -242,7 +303,7 @@ function cleanPrefs(v: unknown): ModelPrefs {
   const out: ModelPrefs = {};
   if (!v || typeof v !== "object" || Array.isArray(v)) return out;
   for (const [p, pref] of Object.entries(v as Record<string, any>)) {
-    if (!allProviders().some((s) => s.id === p) || typeof pref?.model !== "string" || !modelSpec(p as ProviderId, pref.model)) continue;
+    if (!knownProvider(p) || typeof pref?.model !== "string" || !modelSpec(p as ProviderId, pref.model)) continue;
     const thinking = EFFORT_ORDER.includes(pref.thinking) ? pref.thinking : defaultEffort(p as ProviderId, pref.model);
     out[p] = { model: pref.model, thinking: clampEffort(p as ProviderId, pref.model, thinking) };
   }
@@ -265,16 +326,20 @@ export function configWritesSettled(): Promise<void> {
 // 不被抹掉）；盘上的文件坏了，先原样改名留证（.corrupt-<时间>）再写新的，绝不直接盖掉。API key 与
 // baseUrl 从不写进这里（key 在加密存储，baseUrl 来自环境变量 / 目录）。
 function persistChoice(): void {
+  // 还在等模型中心那家出现：盘上那份选择原样留着，别被启动时的兜底厂商盖掉
+  const pc = pendingChoice;
   const mine = {
     v: 1,
-    provider: config.provider,
-    model: config.model,
-    thinking: config.thinking,
+    provider: pc ? pc.provider : config.provider,
+    model: pc ? pc.model : config.model,
+    thinking: pc ? pc.thinking : config.thinking,
     permissionMode: config.permissionMode,
     permissionRules: config.permissionRules,
     access: config.access,
     fast: config.fast,
-    models: modelPrefs,
+    // 就是默认工作区就不记（undefined 盖掉盘上的旧值、序列化时整项去掉）：默认位置以后改了跟着走
+    workspace: config.workspace === defaultWorkspace() ? undefined : config.workspace,
+    models: { ...pendingModels, ...modelPrefs },
   };
   const file = choiceFile();
   persistQueue = persistQueue
@@ -301,11 +366,47 @@ let config: RuntimeConfig = {
   permissionMode: saved?.permissionMode ?? "auto",
   permissionRules: saved?.permissionRules ?? { allow: [], deny: [], ask: [] },
   thinking: saved?.thinking ?? clampEffort(initP, initDefaults.model, "off"),
-  workspace: defaultWorkspace(),
+  workspace: saved?.workspace ?? defaultWorkspace(),
   access: accessLock() ?? saved?.access ?? defaultAccess(),
   fast: saved?.fast ?? false,
 };
 const modelPrefs: ModelPrefs = saved?.models ?? {};
+let pendingChoice: SavedConfig["pending"] | null = saved?.pending ?? null;
+const pendingModels: Record<string, { model: string; thinking?: string }> = saved?.pendingModels ?? {};
+
+// 模型中心的服务晚于配置出现（启动时 plugin-providers.json 先是空表）：一出现就把盘上的选择换回来。
+// getConfig / setConfig 进门先调；用户在此之前亲手换了厂商就作罢（setConfig 清掉 pendingChoice）。不写盘——盘上本来就是这份。
+// 旧的本机厂商（local）同理：接替它的插件服务出现了才换成那张卡上的型号（旧 id 按别名认，档位照旧本机的口径）。
+function settleLegacy(p: string, pref: { model?: string; thinking?: string }): { provider: string; model?: string; thinking?: string } {
+  if (!isLegacyLocal(p)) return { provider: p, ...pref };
+  const r = resolveLegacyProvider(p, pref.model ?? "");
+  if (isLegacyLocal(r.provider)) return { provider: p, ...pref };
+  const th = pref.thinking as ThinkingLevel;
+  return { provider: r.provider, model: r.model, ...(EFFORT_ORDER.includes(th) ? { thinking: legacyThinking(th, modelSpec(r.provider as ProviderId, r.model)?.efforts) } : {}) };
+}
+function settlePending(): void {
+  for (const [key, raw] of Object.entries(pendingModels)) {
+    const { provider: p, ...pref } = settleLegacy(key, raw);
+    if (!knownProvider(p) || !pref.model) continue;
+    delete pendingModels[key];
+    if (modelPrefs[p] || !modelSpec(p as ProviderId, pref.model)) continue;
+    const th = EFFORT_ORDER.includes(pref.thinking as ThinkingLevel) ? (pref.thinking as ThinkingLevel) : defaultEffort(p as ProviderId, pref.model);
+    modelPrefs[p] = { model: pref.model, thinking: clampEffort(p as ProviderId, pref.model, th) };
+  }
+  if (!pendingChoice) return;
+  const settled = settleLegacy(pendingChoice.provider, pendingChoice);
+  const known = knownProvider(settled.provider);
+  if (!known) return;
+  const pc = settled;
+  pendingChoice = null;
+  const d = providerDefaults(known);
+  const model = pc.model && modelSpec(known, pc.model) ? pc.model : d.model;
+  const thinking = EFFORT_ORDER.includes(pc.thinking as ThinkingLevel)
+    ? clampEffort(known, model, pc.thinking as ThinkingLevel)
+    : defaultEffort(known, model);
+  config = { ...config, provider: known, model, thinking, baseUrl: d.baseUrl };
+  modelPrefs[known] = { model, thinking };
+}
 
 // 切到某家而没点名型号时用的型号：这家上次用的（仍在目录里）优先，没有才是厂商默认
 function preferredModel(p: ProviderId): { model: string; thinking: ThinkingLevel } | null {
@@ -314,6 +415,7 @@ function preferredModel(p: ProviderId): { model: string; thinking: ThinkingLevel
 }
 
 export function getConfig(): RuntimeConfig {
+  settlePending();
   // 成员实例：选着的是管理员共享的服务，管理员取消了共享（或删了）——退回默认厂商，别停在一个成员自己修不了的服务上
   //（setConfig 收尾会再调一次这里，那时已经换掉了，不会再进来）
   if (tenantMode() && isCustomProviderId(config.provider) && !getCustomProvider(config.provider)) forgetProvider(config.provider);
@@ -359,8 +461,9 @@ const cleanRuleList = (v: unknown): string[] =>
 // 显示的那一份）共用这一套校验与联动。不合法就抛——调用方回 400。
 // opts.ownKey：同一个补丁里带了这家 provider 的 key（setConfig 用；租户改 baseUrl 要靠它，见 effectiveBaseUrl）。
 export function resolveConfig(base: RuntimeConfig, patch: Omit<ConfigPatch, "apiKey">, opts: { ownKey?: boolean } = {}): RuntimeConfig {
+  patch = legacyPatch(patch);
   const { workspace, access, permissionMode, permissionRules, ...rest } = patch;
-  if (rest.provider !== undefined && !allProviders().some((p) => p.id === rest.provider)) {
+  if (rest.provider !== undefined && !knownProvider(rest.provider)) {
     throw new Error(`unknown provider: ${String(rest.provider)}`);
   }
   if (rest.provider !== undefined && disabledProviders().has(String(rest.provider))) {
@@ -395,6 +498,10 @@ export function resolveConfig(base: RuntimeConfig, patch: Omit<ConfigPatch, "api
   if (permissionMode !== undefined) {
     if (!PERMISSION_MODES.includes(permissionMode)) {
       throw new Error(`invalid permissionMode: ${String(permissionMode)} (use ${PERMISSION_MODES.join(" | ")})`);
+    }
+    // bypass 是管理员专用的全权档：租户 / 成员实例不许进（否则成员可借它越过访问范围锁与密钥守卫）。
+    if (permissionMode === "bypass" && tenantMode()) {
+      throw new Error("bypass mode is not available on this server");
     }
     extra.permissionMode = permissionMode;
   }
@@ -439,6 +546,22 @@ export function resolveConfig(base: RuntimeConfig, patch: Omit<ConfigPatch, "api
   return next;
 }
 
+// 旧的本机厂商（还装着旧前端的手机、评测脚本里写的 local/<型号>）：换成接替它的插件服务（旧 id 按别名认，档位照旧本机的口径），
+// 没有插件接管就说清楚怎么装（调用方回 400）。地址不收：插件服务的地址由注册表现读。
+function legacyPatch<T extends Omit<ConfigPatch, "apiKey">>(patch: T): T {
+  if (!isLegacyLocal(patch.provider)) return patch;
+  const r = resolveLegacyProvider(patch.provider as string, typeof patch.model === "string" ? patch.model : "");
+  if (isLegacyLocal(r.provider)) throw new Error(LEGACY_LOCAL_MESSAGE);
+  const provider = r.provider as ProviderId;
+  const { baseUrl: _old, ...rest } = patch;
+  return {
+    ...rest,
+    provider,
+    ...(typeof patch.model === "string" ? { model: r.model } : {}),
+    ...(patch.thinking !== undefined && EFFORT_ORDER.includes(patch.thinking) ? { thinking: legacyThinking(patch.thinking, modelSpec(provider, r.model)?.efforts) } : {}),
+  } as T;
+}
+
 // M11（N33）：新会话的配置快照——发起端带来界面上显示的这几项，其余（规则、baseUrl……）照全局。形状不对就抛（400）。
 const SNAPSHOT_KEYS = ["provider", "model", "thinking", "workspace", "access", "permissionMode"] as const;
 export function sessionConfigSnapshot(raw: unknown): RuntimeConfig {
@@ -454,11 +577,18 @@ export function sessionConfigSnapshot(raw: unknown): RuntimeConfig {
 }
 
 export function setConfig(patch: ConfigPatch): RuntimeConfig {
-  const { apiKey, ...rest } = patch;
+  settlePending();
+  const { apiKey, ...given } = patch;
+  const rest = legacyPatch(given);
   if (typeof apiKey === "string" && apiKey.trim() && isSharedProvider(rest.provider ?? config.provider)) {
     throw new Error("这是管理员共享的服务，只有管理员能修改");
   }
+  if (typeof apiKey === "string" && apiKey.trim() && !isCustomProviderId(rest.provider ?? config.provider) && hostManagesBuiltins()) {
+    throw new Error("这家厂商的 Key 在模型中心里管理：到「设置 › 模型中心」添加或修改它的服务");
+  }
   config = resolveConfig(config, rest, { ownKey: typeof apiKey === "string" && Boolean(apiKey.trim()) });
+  // 亲手换了厂商：盘上那份待认领的选择作废
+  if (rest.provider !== undefined) pendingChoice = null;
   if (typeof apiKey === "string" && apiKey.trim()) {
     // 一律落加密存储（重启还在）。内置几家以前只在内存，harness 一重启就丢
     if (isCustomProviderId(config.provider)) setCustomProviderKey(config.provider, apiKey.trim());
@@ -475,9 +605,29 @@ export function setConfig(patch: ConfigPatch): RuntimeConfig {
   return getConfig();
 }
 
+// 设置页逐家填内置厂商的 key：只存 key，不切换当前厂商（setConfig 带 apiKey 时存给的是切过去之后的那家）。
+// 自定义服务的 key 归它自己的编辑器，不收。不合法就抛——调用方回 400。
+export function setProviderKey(provider: unknown, apiKey: unknown): void {
+  const id = String(provider ?? "");
+  if (isCustomProviderId(id) || !knownProvider(id)) throw new Error(`unknown provider: ${id}`);
+  if (disabledProviders().has(id)) throw new Error(`provider ${id} is not available on this server`);
+  // 宿主的模型中心接管了自带厂商：Key 只在那里填（这里存了也不会用）
+  if (hostManagesBuiltins()) throw new Error("这家厂商的 Key 在模型中心里管理：到「设置 › 模型中心」添加或修改它的服务");
+  const key = typeof apiKey === "string" ? apiKey.trim() : "";
+  if (!key) throw new Error("apiKey is required");
+  if (key.length > 4000) throw new Error("apiKey is too long");
+  overrideKeys[id as ProviderId] = key;
+  setBuiltinProviderKey(id, key);
+  // MiMo 的地址跟着 key 前缀走（tp- = Token Plan）：正用着它就按新 key 重算一次地址
+  if (config.provider === "mimo" && id === "mimo") config.baseUrl = providerDefaults("mimo").baseUrl;
+}
+
 export function resolveKey(provider: ProviderId): string | undefined {
   if (isCustomProviderId(provider)) return customProviderKey(provider);
-  return overrideKeys[provider] || savedBuiltinProviderKey(provider) || envKeys[provider];
+  // 宿主的模型中心接管了自带厂商（管理员实例）：只认它给的 Key——在模型中心删掉 / 停用这家的服务，这家就没有 Key。
+  if (hostManagesBuiltins()) return hostBuiltin(provider)?.key;
+  // 成员实例：自己填的 > 环境里的 > 管理员在模型中心里标了「共享给成员」的那一把
+  return overrideKeys[provider] || savedBuiltinProviderKey(provider) || envKeys[provider] || hostBuiltin(provider)?.key;
 }
 
 // 自定义服务被删了而全局正选着它：退回启动时的默认厂商（上次的选择文件也跟着改写）。

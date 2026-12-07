@@ -31,7 +31,7 @@ import { devicesEnabled } from '@bridge/core/runtime/devices.mjs';
 import { ensureHostSecret } from '@bridge/core/runtime/host-secret.mjs';
 import { mintAgentDeviceToken } from '@bridge/core/runtime/agent-device-token.mjs';
 import { ensureHarnessUp, killTreeAndWait, stopHarnessGracefully } from '../runtime/harness-watchdog.mjs';
-import { harnessDataEnv, harnessEnvFile, harnessItemPath, planHarnessData, prepareHarnessData, trashedHarnessDirs } from '../runtime/harness-data.mjs';
+import { harnessDataEnv, readEnvFile, harnessEnvFile, harnessItemPath, planHarnessData, prepareHarnessData, trashedHarnessDirs } from '../runtime/harness-data.mjs';
 import { harnessDir } from '../harness-dir.mjs';
 import { CORE_REGISTER_URL } from '@bridge/core/modules/core-resolve.mjs';
 import { agentEnabled } from '@bridge/core/runtime/agent-status.mjs';
@@ -71,6 +71,14 @@ const ADMIN_DATA_READY = prepareHarnessData({
 const currentAdminEnvFile = () => adminPrepared?.fallbacks?.HARNESS_ENV_FILE || ADMIN_ENV_FILE;
 // 管理员实例的数据位置环境（进程环境 + 数据目录 / 迁移定下的项），同下方 admin 的 env。
 const adminDataEnv = () => ({ ...process.env, ...harnessDataEnv({ dataDir: ADMIN_DATA.dataDir, prepared: adminPrepared, envFile: ADMIN_ENV_FILE }) });
+// 默认工作区兜底（11-13）：数据根就是程序目录（维护者正式服、源码直接跑）时不迁移，没人给 WORKSPACE_DIR，harness 以前落在
+// <harness>/workspace——源码仓库里，新对话的产物（apk、视频、报告）全堆进仓库。没指定就同迁移那条路：用 bridge 工作空间。
+// 进程环境 / .env 里写了的照旧说了算（spawn 时给的值会压过 .env，所以 .env 写了就不给）。
+const adminWorkspaceDefault = (env) => {
+  if (String(env.WORKSPACE_DIR ?? '').trim()) return {};
+  if (String(readEnvFile(currentAdminEnvFile()).WORKSPACE_DIR ?? '').trim()) return {};
+  return VAULT ? { WORKSPACE_DIR: VAULT } : {};
+};
 // 管理员那份自定义服务目录：成员实例只读它，用管理员标了「共享给成员」的服务（harness/server/custom-providers.ts）。
 export const adminCustomProvidersDir = () => harnessItemPath('custom-providers', { env: adminDataEnv(), envFile: currentAdminEnvFile(), harnessDir: HARNESS_DIR });
 // 可经环境变量覆盖：并行 worktree 各跑一份 bridge，就得各带一个 harness，不能共抢 8799。
@@ -207,19 +215,20 @@ class HarnessInstance {
     req.pipe(upstream);
   }
 
-  // M8：给 harness 发一个带令牌的请求，2xx 算成功。
-  request(method, pathname, body) {
+  // M8：给 harness 发一个带令牌的请求，2xx 算成功。opts：headers 多带的请求头（拉取请求事件 deliverPrEvent、会话协作 familyCall 用；
+  // 令牌头排在后面，调用方盖不掉）、timeout / timeoutMs 时限（默认 3 秒）。
+  request(method, pathname, body, { headers: more = {}, timeout, timeoutMs } = {}) {
     return new Promise((resolve) => {
       const payload = body === undefined ? null : JSON.stringify(body ?? {});
       const r = http.request(
         {
-          host: HARNESS_HOST, port: this.port, path: pathname, method, timeout: 3000,
-          headers: { ...this.headers(), ...(payload ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {}) },
+          host: HARNESS_HOST, port: this.port, path: pathname, method, timeout: timeout || timeoutMs || 3000,
+          headers: { ...more, ...this.headers(), ...(payload ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {}) },
         },
         (res) => {
           let buf = '';
           res.on('data', (c) => { buf += c; });
-          res.on('end', () => { let json = null; try { json = JSON.parse(buf); } catch {} resolve({ ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300, json }); });
+          res.on('end', () => { let json = null; try { json = JSON.parse(buf); } catch {} resolve({ ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300, status: res.statusCode || 0, json }); });
         },
       );
       r.on('error', () => resolve({ ok: false, json: null }));
@@ -256,6 +265,7 @@ const admin = new HarnessInstance({
     // 数据目录（S2）：只在 harness 是扩展自带的时候给；harness 各项自己的变量（含 .env 里写的）仍然优先。
     // 另加迁移定下的默认工作区（.env 里写了就不加）与本次没复制成、先指回原件的项，见 harness-data.mjs harnessDataEnv。
     ...adminDataEnv(),
+    ...adminWorkspaceDefault(adminDataEnv()),
     // 自定义服务编辑器里出「共享给成员」开关：成员实例经 DIMENSIO_SHARED_PROVIDERS_DIR 读到标了共享的那几条（见 tenantEnv）。
     DIMENSIO_PROVIDER_SHARING: '1',
     PORT: String(HARNESS_PORT),
@@ -464,6 +474,27 @@ async function instanceFor(ctx) {
   return t;
 }
 
+// ── 拉取请求自动修复的事件（2026-11-02）─────────────────────────────────────────
+// src/runtime/pr-monitor.mjs 的后台扫描发现 CI 失败 / 合并冲突 / 新评审意见，经 src/routes/agent-pr.mjs 登记的 deliver 调到这里：
+// 把 <ci-monitor-event> 推给这个人的 harness 实例（没在跑就拉起来），由它在那个会话里以 harness 片段开一轮（harness/server/pr.ts）。
+// 请求另带发给这个实例的同机凭据（BRIDGE_PLUGIN_SECRET，见 deviceEnv）：浏览器经 /api/harness 反代也打得到同一个路径，
+// 但拿不到这把凭据——伪造不出「bridge 发来的事件」。回 { ok } / { ok:false, busy } / { ok:false, gone } / { ok:false, reason }。
+export async function deliverPrEvent(ctx, sessionId, text) {
+  if (!agentEnabled('dimensio')) return { ok: false, reason: 'dimensio 未启用' };
+  if (ctx.kind === 'user' && !ctx.allowDimensio) return { ok: false, reason: '这个账号没有 dimensio 的使用权限' };
+  const inst = await instanceFor(ctx);
+  if (!inst || (inst === admin && !adminDataSettled)) return { ok: false, busy: true, reason: 'dimensio 实例暂时起不来' };   // 满了 / 在搬数据：当忙，下次扫描再来
+  if (!(await inst.ensure())) return { ok: false, reason: 'harness 启动失败' };
+  inst.lastUsed = Date.now();
+  const secret = deviceEnv(ctx.kind === 'user' ? ctx.user : null).BRIDGE_PLUGIN_SECRET;
+  const r = await inst.request('POST', '/api/pr/event', { sessionId, text }, { headers: { 'x-bridge-event-secret': secret }, timeout: 15_000 });
+  if (r.ok) return { ok: true };
+  const code = r.json && r.json.code;
+  if (r.status === 409 || r.status === 503) return { ok: false, busy: true, reason: (r.json && r.json.error) || '会话正在忙' };
+  if (r.status === 404 && code === 'session_not_found') return { ok: false, gone: true, reason: '会话已不存在' };
+  return { ok: false, reason: (r.json && r.json.error) || (r.status ? `harness 回 ${r.status}` : '连不上 harness') };
+}
+
 // bridge 进程内其他直连 harness 的调用方用：harness 的 API 一律只认令牌（S1），不再放行「回环 + 无 Origin」。
 export function harnessInternalHeaders() { return admin.headers(); }
 // 所有在跑的实例（预览子域路由要挨个问它们的服务注册表）。
@@ -478,7 +509,7 @@ export function adminDataDir() { return ADMIN_DATA.dataDir; }
 // M15（kimi K32）：远端的凭证不往 harness 带——bridge 的 Authorization / Cookie 与地址栏里的 ?token=（GET 资源用）只在 bridge
 // 这一层鉴权时用，harness 只认进程内能力令牌、根本不读它们。以前原样转过去：harness 或它起的工具哪天把请求头 / URL 记进
 // 日志、诊断包，管理员令牌就跟着落了盘。
-const STRIP_HEADERS = ['authorization', 'cookie', 'proxy-authorization'];
+const STRIP_HEADERS = ['authorization', 'cookie', 'proxy-authorization', 'x-dimensio-family-call'];
 export function upstreamRequest(reqHeaders, url, token = ADMIN_TOKEN) {
   let search = url.search || '';
   if (url.searchParams?.has('token')) {
@@ -494,6 +525,62 @@ export function upstreamRequest(reqHeaders, url, token = ADMIN_TOKEN) {
   delete headers[INTERNAL_TOKEN_HEADER];
   headers[INTERNAL_TOKEN_HEADER] = token;
   return { path: url.pathname.slice(PREFIX.length) + search, headers };
+}
+
+// 会话协作（bridge 里的 Claude ⇄ dimensio，核心 runtime/session-family.mjs 经 getModule('dimensio').familyCall 调）：
+// 带令牌直连这个身份的 harness 实例的 /api/family/<op>（harness/server/family-routes.ts）。成员身份只会落到他自己的实例
+//（instanceFor 按 ctx.key 选），实例没起就拉起来——消息要送到。x-dimensio-family-call 只有这里发得出：反代转发浏览器请求时
+// 剥掉它（STRIP_HEADERS），所以浏览器里的页面冒充不了「Claude 会话发来的消息」。
+const FAMILY_CALL_HEADER = 'x-dimensio-family-call';
+// routine / routine-status：定时任务用 dimensio 跑（核心 runtime/routines-runner.mjs；harness 那边是 routine-runs.ts）——同一把令牌、同一个头
+const FAMILY_OPS = new Set(['spawn', 'deliver', 'state', 'info', 'routine', 'routine-status']);
+export async function familyCall(ctx, op, body, timeoutMs = 30_000) {
+  if (!FAMILY_OPS.has(op)) throw new Error('unknown family op: ' + op);
+  if (!agentEnabled('dimensio') || !ctx || !ctx.allowDimensio) throw new Error('dimensio 没开，或这个账号没有 dimensio');
+  const inst = await instanceFor(ctx);
+  if (!inst) throw new Error(`同时在用 dimensio 的人太多了（上限 ${TENANT_MAX}），稍后再试`);
+  if (inst === admin && !adminDataSettled) throw new Error('dimensio 正在把旧数据复制到新的数据目录，稍后再试');
+  if (!(await inst.ensure())) throw new Error('dimensio 没起来');
+  inst.lastUsed = Date.now();
+  const r = await inst.request('POST', '/api/family/' + op, body ?? {}, { timeoutMs, headers: { [FAMILY_CALL_HEADER]: '1' } });
+  if (!r.json || typeof r.json !== 'object') throw new Error(`dimensio 没答（${r.status ? 'HTTP ' + r.status : '连不上'}）`);
+  return r.json;   // { ok, ... }：拒收 / 关系不对是 4xx + { ok:false, error }
+}
+
+// —— 子 agent 调用策略（设置 › dimensio › 子 agent 调用策略，核心 routes/dispatch.mjs 经 getModule('dimensio') 调）——
+// 策略存在核心（runtime/dispatch-policy.mjs 的 dimensio 作用域），但候选与成本只有实例知道（哪些厂商有 Key、本机引擎起没起）：
+// 设置页要的四档落点由这个身份的实例按传过来的策略现算（harness/server/dispatch-routes.ts）。实例没起就拉起来（同进 dimensio 设置分区）。
+async function readyInstance(ctx) {
+  if (!agentEnabled('dimensio')) throw new Error('dimensio 没开');
+  // 只给管理员与有 dimensio 的成员：快照访客等别的身份在 instanceFor 里会落到管理员实例上，不能借它看到管理员能用的型号
+  if (!ctx || ctx.snap || (ctx.kind !== 'admin' && ctx.kind !== 'user')) throw new Error('这个身份用不了 dimensio');
+  if (ctx.kind === 'user' && !ctx.allowDimensio) throw new Error('这个账号没有 dimensio 的使用权限');
+  const inst = await instanceFor(ctx);
+  if (!inst) throw new Error(`同时在用 dimensio 的人太多了（上限 ${TENANT_MAX}），稍后再试`);
+  if (inst === admin && !adminDataSettled) throw new Error('dimensio 正在把旧数据复制到新的数据目录，稍后再试');
+  if (!(await inst.ensure())) throw new Error('dimensio 没起来');
+  inst.lastUsed = Date.now();
+  return inst;
+}
+/** 按给的策略（可携写法，runtime/dispatch-dimensio.mjs）算四档落点 → { tiers, candidates, unrated }。失败抛（人话）。 */
+export async function dispatchPreview(ctx, body) {
+  const inst = await readyInstance(ctx);
+  const r = await inst.request('POST', '/api/dispatch/preview', body ?? {}, { timeoutMs: 10_000 });
+  if (!r.ok || !r.json || !r.json.preview) throw new Error((r.json && r.json.error) || (r.status === 404 ? 'dimensio 版本太旧，算不了落点' : `dimensio 没答（${r.status ? 'HTTP ' + r.status : '连不上'}）`));
+  return r.json.preview;
+}
+/** 实例里旧的调度偏好 → { ladder, note }（迁进核心的 dimensio 那份用）。 */
+export async function dispatchLegacy(ctx) {
+  const inst = await readyInstance(ctx);
+  const r = await inst.request('GET', '/api/dispatch/legacy', undefined, { timeoutMs: 5_000 });
+  if (!r.ok || !r.json) throw new Error('dimensio 没答');
+  return r.json;
+}
+/** 策略变了：叫这个身份在跑的实例丢掉缓存，下一个会话按新的（没在跑的不拉起，它起来时自己会取）。 */
+export function dispatchChanged(ctx) {
+  const inst = !ctx ? null : ctx.kind === 'user' ? tenants.get(ctx.key) : ctx.kind === 'admin' ? admin : null;
+  if (!inst || !inst.alive()) return;
+  inst.request('POST', '/api/dispatch/refresh', {}, { timeoutMs: 3_000 }).catch(() => {});
 }
 
 // 2026-10-22：两个嵌入页（deepseek / zhipu）已删除，连同它们的免鉴权放行（STATIC_UI_RE）——
@@ -549,6 +636,19 @@ function shutdownForSignal() {
   hard.unref();
   void Promise.allSettled(all.map((t) => t.stop())).finally(() => process.exit(0));
 }
+// 所有 dimensio 实例眼下在跑几轮（「空闲时重启」/ 桌面客户端等空闲装更新要数上它们——以前只数 bridge 进程里的轮，
+// dimensio 的轮跑在 harness 子进程里，没算进去，空闲重启照样把它腰斩）。问不到的实例按 1 轮算：宁可多等也别打断。
+export async function busyRuns() {
+  const all = [admin, ...tenants.values()].filter((t) => t.alive());
+  const counts = await Promise.all(all.map(async (t) => {
+    const r = await t.request('GET', '/api/busy');
+    if (!r.ok) return 1;
+    const runs = Array.isArray(r.json?.runs) ? r.json.runs.length : 0;
+    return runs || (r.json?.running ? 1 : 0);
+  }));
+  return counts.reduce((a, b) => a + b, 0);
+}
+
 // 控制台「重启服务」（runtime/service-control.mjs）用：同一套排空，但不替调用方退出进程。
 export function drainHarnesses() {
   shuttingDown = true;

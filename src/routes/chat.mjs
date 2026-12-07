@@ -19,21 +19,46 @@ import { isCustomModelId, customEffortOk, customOwner } from '../runtime/claude-
 // 官方型号 + 自定义 API 的 custom:<服务>:<模型>（存在与否、谁能用由 runClaudeChat 判，给人话报错）
 const claudeModelOk = (m) => CLAUDE_MODELS.has(m) || isCustomModelId(m);
 import { AGENT_BY_ID, agentOfChat } from '../config/agents.mjs';
+import { GEMINI_RETIRED } from './gemini-retired.mjs';
 import { moduleChat } from '../modules/registry.mjs';
 import { billingUser, quotaBlock } from '../runtime/quota.mjs';
 import { noteTurnStart } from '../users.mjs';
 import { writeSseHeaders, sseWrite } from '../runtime/sse.mjs';
 import { UPLOADS, MODEL } from '../config/index.mjs';
-import { contextFor, replayHeadersOf } from '../runtime/identity.mjs';
+import { contextFor, replayHeadersOf, INTERNAL_IDENTITY } from '../runtime/identity.mjs';
 import { findExternalHolder } from '../runtime/external-holder.mjs';
 import { findGenBySession } from '../runtime/gen.mjs';
 import { setQueueReplayer, fakeRequest, fakeResponse, listQueue, enqueue, enqueueFront, removeItem, moveItem, clearQueue, drain as drainQueue } from '../runtime/claude-queue.mjs';
 import { touchSnap, SNAP_MAX_TURNS, snapAllowsFable } from './chat-snapshot.mjs';
 import { getLimitResume, setLimitAutoContinue } from '../runtime/limit-resume.mjs';
 import { FAMILY_REQ } from '../runtime/session-family.mjs';
+import { projectSourceNote } from './project-mode.mjs';
+import { isModeShape, modeFor } from '../runtime/claude-modes.mjs';
 import { registerPermissionRoutes } from '../runtime/permissions.mjs';
 import { supersedeOffer } from '../runtime/session-proposals.mjs';
 import { startTurnTiming, markTurn, handedTurn } from '../runtime/turn-timing.mjs';
+
+// 内部字段 pluginOrigin（插件应用页面开的会话，plugins/page-chat.mjs）：只认带进程内身份标记（INTERNAL_IDENTITY）的请求、
+// 只对新会话、快照轮不给。清洗：插件 id / 应用 id 照命名规则，标签一行、≤60 字。不合格 = 不打标。
+export function pluginOriginFor(req, parsed, { sessionId, isSnap } = {}) {
+  if (isSnap || sessionId || !req || !req[INTERNAL_IDENTITY]) return null;
+  const o = parsed && parsed.pluginOrigin;
+  if (!o || typeof o !== 'object' || Array.isArray(o)) return null;
+  const plugin = String(o.plugin || '');
+  if (!/^[a-z][a-z0-9-]{0,47}$/.test(plugin)) return null;
+  const app = /^[a-z][a-z0-9-]{0,31}$/.test(String(o.app || '')) ? String(o.app) : null;
+  return { plugin, app, label: String(o.label || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 60) };
+}
+
+// 内部字段 viaAgent（别的 agent 经 bridge 操作 chat.send 发来的这一轮，agent-api/ops/chat.mjs 按调用方 env.instance 带上）：
+// 同 pluginOrigin 只认进程内请求，网络上来的 body 写了也不认。值只认几个 agent id；插件事件 turn.start / turn.end 的 via、
+// 插件消息改写与提示的 turn.via 据此知道「这条不是用户本人发的」。排队消息重放不经内部请求，不带 via。
+const VIA_AGENTS = ['agy', 'dimensio', 'codex'];
+export function viaAgentFor(req, parsed, { isSnap } = {}) {
+  if (isSnap || !req || !req[INTERNAL_IDENTITY]) return '';
+  const v = parsed && parsed.viaAgent;
+  return VIA_AGENTS.includes(v) ? v : '';
+}
 
 // 这条请求的发起客户端（请求头 + JSON 体；排队消息重放时是当初那条的）。
 export function clientOf(headers, parsed, url = '/api/chat') {
@@ -59,6 +84,9 @@ export function clientOf(headers, parsed, url = '/api/chat') {
   const narrow = parsed.narrow === true;
   return { ua, source, fromPhone, originDevice, fromComputer, narrow };
 }
+
+// 插话也带上那条消息的客户端形态（agents/claude/turn-ledger.mjs 的 setTurnOrigin，插话只升不降）：手机文件工具、出图平台按它现判。
+export const steerClient = (headers, parsed, url) => { const c = clientOf(headers || {}, parsed || {}, url); return { phone: c.fromPhone, narrow: c.narrow }; };
 
 // 这条消息从哪台客户端发来（runtime/client-origins.mjs）：不进提示词，agent 要在用户本地做事时用 devices 工具现查。
 // 桌面客户端只认这个身份自己、没吊销的设备；手机顺手记进手机名册（机型从 UA 抠）。
@@ -122,7 +150,7 @@ export function registerChatRoutes(router, { authOk, identify }) {
       if (live && !live.done && typeof live.steer === 'function') {
         const r = removeItem(ctx.key, sid, itemId);
         if (!r.raw) return reply(404, { error: '这条排队消息已经不在了', items: r.items });
-        const uuid = live.steer({ message: r.raw.text, attachments: r.raw.attachments, origin: chatOrigin(ctx, { headers: r.raw.headers, body: r.raw.body, url: r.raw.url }) });
+        const uuid = live.steer({ message: r.raw.text, attachments: r.raw.attachments, origin: chatOrigin(ctx, { headers: r.raw.headers, body: r.raw.body, url: r.raw.url }), client: steerClient(r.raw.headers, r.raw.body, r.raw.url) });
         if (uuid) return reply(200, { items: r.items, steered: true, uuid });
         // 插不进（这一轮恰好在收尾 / 挂起等后台任务）：放回队首，收尾后第一个发
         enqueueFront(ctx.key, sid, r.raw);
@@ -132,6 +160,23 @@ export function registerChatRoutes(router, { authOk, identify }) {
       return reply(ok ? 200 : 409, { items: listQueue(ctx.key, sid), sent: ok });
     }
     return reply(400, { error: 'unknown op' });
+  });
+
+  // —— 撤回插话：Claude 读到之前把它从这一轮里抽回来，原文与附件交还输入栏（agents/claude.mjs 的 gen.unsteer）——
+  router.on('POST', '/api/claude/unsteer', async (req, res) => {
+    const id = identify(req);
+    if (id.kind === 'none' || id.kind === 'share') { res.writeHead(401, { 'Content-Type': 'text/plain' }); res.end('unauthorized'); return; }
+    const ctx = contextFor(id);
+    let b; try { b = JSON.parse(await readBody(req)); } catch { res.writeHead(400); res.end('bad json'); return; }
+    const reply = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    const sid = String(b.session || '');
+    const uuid = String(b.uuid || '');
+    if (!/^[0-9a-fA-F-]{8,}$/.test(sid) || !/^[0-9a-fA-F-]{8,}$/.test(uuid)) return reply(400, { error: 'bad request' });
+    const live = findGenBySession(ctx.key, sid);
+    if (!live || typeof live.unsteer !== 'function') return reply(409, { ok: false, reason: 'read', error: 'Claude 已经读到这条了' });
+    const r = await live.unsteer(uuid);
+    if (!r.ok) return reply(409, { ok: false, reason: r.reason, error: r.reason === 'unknown' ? '这条插话撤不回了' : 'Claude 已经读到这条了' });
+    return reply(200, r);
   });
 
   // —— 5 小时限额「重置后自动继续」（limit-resume.mjs）：卡片读状态 / 勾选框开关 ——
@@ -174,7 +219,9 @@ export function registerChatRoutes(router, { authOk, identify }) {
 
     let parsed;
     try {
-      parsed = JSON.parse(await readBody(req));
+      // 服务端自己发起的轮（会话派生 / 会话间消息，FAMILY_REQ 只挂在进程内的假请求上）：开子会话可以把附带文件的全文
+      // 放进第一条消息（mcp/session-tools.mjs 的 files，最多 80 万字），1MB 装不下；网上来的请求照旧 1MB
+      parsed = JSON.parse(await readBody(req, req[FAMILY_REQ] ? 16_000_000 : undefined));
     } catch {
       res.writeHead(400, { 'Content-Type': 'text/plain' });
       res.end('bad json');
@@ -209,21 +256,28 @@ export function registerChatRoutes(router, { authOk, identify }) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: label + ' 未启用，或你的账号没有使用权限' }));
     };
-    // Antigravity 已下线：老客户端仍可能发 agent:'antigravity'，显式回 410，别落进下面「认不出的按 Claude 跑」。
-    if (parsed.agent === 'antigravity' || parsed.agent === 'agy') {
+    // Gemini 对话 2026-11-04 下线：老 apk 仍可能发 agent:'vertex'，同样显式 410（中文说明老 apk 直接显示）。
+    if (parsed.agent === 'vertex' || parsed.agent === 'gemini') {
+      res.writeHead(410, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: GEMINI_RETIRED }));
+      return;
+    }
+    // 新分页走 agent:'agy'；对仍发 agent:'antigravity' 的请求显式回 410，避免静默回落进默认 Claude 分支。
+    if (parsed.agent === 'antigravity') {
       res.writeHead(410, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Antigravity 已下线' }));
       return;
     }
-    // 功能扩展的 agent（vertex / antigravity / codex）：扩展没装 = 这个 agent 不可用，同样回 403。
+    // 功能扩展的 agent（codex）：扩展没装 = 这个 agent 不可用，同样回 403。
     const extAgent = typeof parsed.agent === 'string' ? agentOfChat(parsed.agent) : null;   // 认不出的一律按 Claude（同旧行为）
     if (extAgent && extAgent !== 'claude') {
       const handler = moduleChat(parsed.agent);
       if (!handler || !ctx.agents.includes(extAgent)) return denied(AGENT_BY_ID[extAgent].label);
-      // 附件守卫（attachment-guard.mjs）同 Claude 分支；扩展可追加自己的根（Codex 的项目目录）。
-      const attachments = (extraRoots = []) => filterAttachmentPaths(parsed.attachments, {
+      // 附件守卫（attachment-guard.mjs）同 Claude 分支；扩展可追加自己的根（Codex / agy 的项目目录）。
+      const attachments = (extraRoots = [], extraExact = []) => filterAttachmentPaths(parsed.attachments, {
         allowAnywhere: ctx.kind === 'admin',
         roots: [ctx.uploads, ctx.cwd, ...extraRoots],
+        exactRoots: [ctx.cwd, ...extraExact],
       });
       // 额度（开源路线 S2-6，runtime/quota.mjs）：扩展 agent（Gemini）的对话轮和 Claude 同一道闸、同一个账本，开跑即记。
       const billTo = (message || (Array.isArray(parsed.attachments) && parsed.attachments.length)) ? billingUser(ctx) : null;
@@ -232,7 +286,12 @@ export function registerChatRoutes(router, { authOk, identify }) {
         if (block) { writeSseHeaders(res); sseWrite(res, { type: 'error', kind: 'quota', title: block.title, message: block.message }); res.end(); return; }
         try { noteTurnStart(billTo); } catch {}
       }
-      return handler(req, res, { parsed, message, sessionId, ctx, attachments });
+      // client：这条消息从哪台客户端发来（扩展 agent 的设备工具 / 内嵌图表按它定默认设备与出图宽度）
+      const client = {
+        fromPhone: fromPhone === true, fromComputer: fromComputer || '', narrow: narrow === true,
+        origin: chatOrigin(ctx, { headers: req.headers, body: parsed, url: req.url }),
+      };
+      return handler(req, res, { parsed, message, sessionId, ctx, attachments, client });
     }
     let model = claudeModelOk(parsed.model) ? parsed.model : (MODEL || undefined);
     // 快照（公开链接）禁用 Fable 时（分群设置 fable5，覆盖整个 Fable 5.x 档），把 Fable 请求
@@ -252,6 +311,8 @@ export function registerChatRoutes(router, { authOk, identify }) {
     const fast = parsed.fast === true && !isSnap;   // fast mode 消耗额外用量，快照访客不给
     // 会话级选择器记忆：记「用户显式选了什么」而非 clamp 后的回落值——没选就存 null，
     // 恢复时选择器回到「默认」态，服务端默认将来变了也跟着走。快照访客不记。
+    // 新会话草稿里选的形态：项目对话，或插件登记的运行模式（runtime/claude-modes.mjs；这个身份用得了才收，用不了按普通对话）
+    const draftShape = isSnap || sessionId ? null : parsed.shape === 'project' ? 'project' : isModeShape(parsed.shape) && modeFor(ctx, parsed.shape) ? parsed.shape : null;
     const chatPrefs = isSnap ? null : {
       model: claudeModelOk(parsed.model) ? parsed.model : null,
       effort: effort || null,
@@ -263,12 +324,9 @@ export function registerChatRoutes(router, { authOk, identify }) {
       ...(!sessionId && typeof parsed.outputStyle === 'string' && /^[\w .()-]{1,80}$/.test(parsed.outputStyle) ? { outputStyle: parsed.outputStyle } : {}),
       // 新会话在输入框下方的设备芯片里选的设备（设备 id / 'none'）。同理只收新会话：续聊改设备走 /api/devices/link。
       ...(!sessionId && typeof parsed.computer === 'string' && /^(none|d-[0-9a-f]{6,24})$/.test(parsed.computer) ? { computer: parsed.computer } : {}),
+      // 项目模式（运行档位 › 项目，runtime/project-mode.mjs）：新会话草稿里选的形态。同理只收新会话——续聊按 chat-prefs 记的形态。
+      ...(draftShape ? { shape: draftShape } : {}),
     };
-    const CHAT_STYLES = new Set(['learning', 'concise', 'explanatory', 'formal']);
-    const style = CHAT_STYLES.has(parsed.style) ? parsed.style : undefined; // normal/未知 → 无额外风格
-    // 自定义风格：前端把用户自建风格的指令文本随请求带上（仅在未命中预设时生效）。
-    // 只进自己会话的 systemPrompt append，无注入面；限长防滥用。
-    const styleText = !style && typeof parsed.styleText === 'string' ? parsed.styleText.trim().slice(0, 4000) : '';
     const research = parsed.research === true; // 深度研究模式
     // 输入建议（官方 prompt suggestion）：新前端开着开关才带 suggest:true——老 apk 不带就不生成，
     // 免得白挂进程、白花额度去算一条没人看得见的建议。快照访客不给。
@@ -282,6 +340,13 @@ export function registerChatRoutes(router, { authOk, identify }) {
     // 只认新会话：限额自动续跑 / 会话唤醒会把首条请求的 body 原样重放、只补上 sessionId，草稿里选的模式（比如计划）
     // 不能跟着它压过会话自己的记忆。
     const permissionMode = !isSnap && !sessionId && typeof parsed.permissionMode === 'string' ? parsed.permissionMode.slice(0, 40) : undefined;
+    // 项目对话（协调者）：新会话由请求带来，续聊由 runClaudeChat 按 chat-prefs 认。会话派生开出来的子会话不收（讨论串是普通会话）。
+    // 定时任务开的新会话也能是项目对话（routines-runner 的 family origin 'routine'）；别的会话间重放照旧不收
+    const fam0 = req[FAMILY_REQ] && req[FAMILY_REQ].origin;
+    // 插件运行模式（'mode:…'）另外认会话派生：开子会话的 mode 参数写进首轮请求体（session-family.spawnChildNow），父会话的请求体从不带它
+    const shape = draftShape && (!fam0 || fam0.kind === 'routine' || (fam0.kind === 'spawn' && isModeShape(draftShape))) ? draftShape : undefined;
+    // 转成项目（普通对话档位菜单里的「转成项目」）：新项目对话以原会话为背景，首条消息前面附一张「原会话」卡（routes/project-mode.mjs）
+    const fromNote = shape === 'project' && !prewarm && typeof parsed.fromSession === 'string' && /^[0-9a-fA-F-]{8,}$/.test(parsed.fromSession) ? await projectSourceNote(ctx, parsed.fromSession).catch(() => '') : '';
     // Claude 项目制（与 codex 同构，项目=工作空间路径=运行 cwd）：
     // 新会话按 claudeProjectId 选项目（缺省=「工作空间」默认项目，胶囊/旧客户端零改动）；
     // 续聊按 transcript 所在目录反查项目——会话的 cwd 一经建立不可改，忽略客户端传值。
@@ -341,9 +406,15 @@ export function registerChatRoutes(router, { authOk, identify }) {
     // 已授权项目内的路径；admin（桌面壳/主机本人）放行任意存在的绝对路径——
     // 桌面拖拽零拷贝引用（拖 20GB 目录进聊天不复制字节，agent 拿原路径按需读）。
     // 设备文件夹引用（device://，runtime/device-refs.mjs）只收这个身份自己、没吊销的设备。
+    let claudeProjectRoots = [];
+    if (ctx.kind !== 'admin' && ctx.claudeProjects) {
+      try { claudeProjectRoots = claudeProjects.listProjects(ctx.claudeProjects, ctx).map((p) => p?.path).filter(Boolean); } catch {}
+    }
+    const claudeExact = [ctx.cwd, claudeProject?.path, ...claudeProjectRoots].filter(Boolean);
     const attachments = filterAttachmentPaths(parsed.attachments, {
       allowAnywhere: ctx.kind === 'admin',
-      roots: [ctx.uploads, ctx.cwd, claudeProject?.path],
+      roots: [ctx.uploads, ...claudeExact],
+      exactRoots: claudeExact,
       deviceRefOk: (id) => { const d = deviceById(id); return !!d && !d.revoked && d.owner === ctx.key; },
     });
     if (!message && !attachments.length && !prewarm) {
@@ -362,7 +433,7 @@ export function registerChatRoutes(router, { authOk, identify }) {
       // 「新会话 / 在这里做」卡还在等、用户没点卡直接发了新消息：卡作废，工具调用照官方告诉 Claude 先处理这条新消息
       if (live && !live.done) supersedeOffer(live);
       if (parsed.priority === 'next' && live && !live.done && typeof live.steer === 'function') {
-        const uuid = live.steer({ message, attachments, origin: chatOrigin(ctx, { headers: req.headers, body: parsed, url: req.url }) });
+        const uuid = live.steer({ message, attachments, origin: chatOrigin(ctx, { headers: req.headers, body: parsed, url: req.url }), client: steerClient(req.headers, parsed, req.url) });
         if (uuid) { handedTurn(req, sessionId, 'steer'); return reply(200, { ok: true, steered: true, uuid }); }
       }
       if (parsed.priority === 'later' && live && !live.done) {
@@ -396,14 +467,14 @@ export function registerChatRoutes(router, { authOk, identify }) {
     // homeRoot 保留身份原本的文件根（覆写前的 cwd）：产物文件夹卡要靠它算「在文件页里的位置」。
     // worktree 会话另带 worktree:{cwd,branch}——session 帧透给前端，工作台当场切到 worktree。
     const claudeCtx = claudeProject
-      ? { ...ctx, cwd: claudeProject.path, homeRoot: ctx.cwd, ...(claudeProject.worktree ? { worktree: { cwd: claudeProject.path, branch: claudeProject.worktree.branch, ...(claudeProject.worktree.name ? { name: claudeProject.worktree.name, root: claudeProject.worktree.root } : {}) } } : {}) }
+      ? { ...ctx, cwd: claudeProject.path, homeRoot: ctx.cwd, ...(claudeProject.id ? { projectId: claudeProject.id } : {}), ...(claudeProject.worktree ? { worktree: { cwd: claudeProject.path, branch: claudeProject.worktree.branch, ...(claudeProject.worktree.name ? { name: claudeProject.worktree.name, root: claudeProject.worktree.root } : {}) } } : {}) }
       : ctx;
     if (prewarm) {
       res.writeHead(202, { 'Content-Type': 'application/json' });
       res.end('{"ok":true}');
       runClaudeChat(req, null, {
-        message: '', sessionId: undefined, model, effort, ultracode, fast, chatPrefs, attachments: [], style, styleText, research, suggest, compactFrac, source, fromPhone, narrow, originDevice, fromComputer, autoRetry,
-        ctx: claudeCtx, prewarm: true, permissionMode,
+        message: '', sessionId: undefined, model, effort, ultracode, fast, chatPrefs, attachments: [], research, suggest, compactFrac, source, fromPhone, narrow, originDevice, fromComputer, autoRetry,
+        ctx: claudeCtx, prewarm: true, permissionMode, shape,
       }).catch((e) => console.log('[claude] prewarm failed:', e && e.message));
       return;
     }
@@ -418,14 +489,21 @@ export function registerChatRoutes(router, { authOk, identify }) {
       body: parsed,
     };
     const restartResume = isSnap || !sessionId ? 0 : Math.max(0, Math.min(9, Number(parsed.restartResume) | 0));
+    // 插件应用页面开的会话（plugins/page-chat.mjs 经 internalRequest 代发）：只认带进程内身份标记的请求——
+    // 网络上来的请求在 body 里写 pluginOrigin 一律忽略，冒充不了「某插件应用替你开的会话」（那会让插件页面能续聊它）。
+    // 只对新会话生效：续聊沿用开会话时打的标。快照轮不给。
+    const pluginOrigin = pluginOriginFor(req, parsed, { sessionId, isSnap });
+    const viaAgent = viaAgentFor(req, parsed, { isSnap });
     return runClaudeChat(req, res, {
-      message, sessionId, model, effort, ultracode, fast, chatPrefs, attachments, style, styleText, research, suggest, compactFrac, source, fromPhone, narrow, originDevice, fromComputer, autoRetry,
+      message: fromNote ? fromNote + '\n\n' + message : message, sessionId, model, effort, ultracode, fast, chatPrefs, attachments, research, suggest, compactFrac, source, fromPhone, narrow, originDevice, fromComputer, autoRetry,
       origin: isSnap ? null : chatOrigin(ctx, { headers: req.headers, body: parsed, url: req.url, family }),
       limitReplay, limitResume: (parsed.limitResume === true || restartResume > 0) && !isSnap, restartResume,
       globalMax: isSnap ? SNAP_MAX_TURNS : undefined,
       ctx: claudeCtx,
       family: isSnap ? null : family,
-      permissionMode,
+      permissionMode, shape,
+      ...(pluginOrigin ? { pluginOrigin } : {}),
+      ...(viaAgent ? { viaAgent } : {}),
     });
   }
 

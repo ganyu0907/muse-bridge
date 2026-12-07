@@ -8,6 +8,7 @@ import { api, getToken } from './api.js';
 import { apiUrl } from './server.js';
 import { t, locale } from './i18n.js';
 import { busOn } from './bus.js';
+import { ui } from './state.svelte.js';
 
 // 「由 X 托管」整句：服务端 supervisor() 回的是机器值（systemd / docker / pm2 / windows / desktop）。
 // desktop = 桌面客户端托管的本机服务端（壳设 BRIDGE_SUPERVISED=desktop），windows = Windows 启动器（bridge-service.mjs）；
@@ -27,7 +28,9 @@ export const sa = $state({
   remote: false,         // 本次是远程管理（手机 / 网页 / 经隧道）进来的——停服务、停隧道、开机自启这类会切断自己的按钮不摆
   overview: null,        // /api/admin/overview
   limits: null,          // /api/status 的 limits（5h/7d 用量）
+  noFiveHour: false,     // 激活号没有 5 小时限额（部分 Ultra）
   gens: [],              // /api/admin/active 的活跃生成
+  agy: null,             // Antigravity 常驻进程状态摘要
   users: [], invites: [],
   agentStatus: [],       // /api/admin/users 附带的 agent 全局状态（按人勾选时把「全局已关 / 不支持多用户」置灰）
   multiUser: true,       // 服务器开没开多用户（features.multiUser 关着：没有注册 / 邀请，只剩服务账号）
@@ -35,7 +38,15 @@ export const sa = $state({
   accounts: [],
   devs: null,            // /api/devices?all=1：全部设备 + 客户端最新版（设备页）
   publicAccess: null,    // /api/admin/public-access：公网访问（内置隧道 / 自己的域名）的完整状态
+  direct: false,         // 从设置「服务器」分组的某一行直接打开到某一页：手机上直接是那一页，返回即关控制台
 });
+
+// 设置「服务器」分组（服务状态 / 公网访问 / 成员与额度里的几行）直接打开控制台的某一页
+export function openServerAdmin(page) {
+  sa.page = page || 'overview';
+  sa.direct = !!page;
+  ui.serverAdminOpen = true;
+}
 
 // 页面在前台才轮询（控制台开着但切到别的标签 / 最小化时别白拉）
 export const pageVisible = () => typeof document === 'undefined' || !document.hidden;
@@ -60,15 +71,21 @@ export const fmtUptime = (s) => { if (!s) return '—'; const h = Math.floor(s /
 // —— 数据装载 ——
 export async function loadOverview() {
   try {
-    sa.overview = await api.get('/api/admin/overview');
+    const ov = await api.get('/api/admin/overview');
+    sa.overview = ov;
+    if (ov?.agy !== undefined) sa.agy = ov.agy;
     sa.ok = true;
   } catch { sa.ok = false; }
 }
 export async function loadLimits() {
-  try { const s = await api.get('/api/status'); sa.limits = s?.limits || null; } catch {}
+  try { const s = await api.get('/api/status'); sa.limits = s?.limits || null; sa.noFiveHour = !!s?.noFiveHour; } catch {}
 }
 export async function loadActive() {
-  try { sa.gens = (await api.get('/api/admin/active'))?.gens || []; } catch {}
+  try {
+    const d = await api.get('/api/admin/active');
+    sa.gens = d?.gens || [];
+    if (d?.agy !== undefined) sa.agy = d.agy;
+  } catch {}
 }
 export async function loadUsers() {
   try {

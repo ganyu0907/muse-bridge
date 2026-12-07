@@ -18,6 +18,7 @@ export type ErrorClass =
   | "billing" // 欠费、额度用完——等多久都没用
   | "context_overflow" // 超出模型窗口
   | "request_too_large" // 请求体过大（多半是图片或很长的工具结果）
+  | "image_too_large" // 单张图超了模型的上限（OpenAI 系「rejects images larger than N bytes」）：压小那张图再发
   | "timeout" // 上游 / 网关超时
   | "server" // 其余 5xx
   | "bad_request" // 其余 4xx：请求本身有问题，重试没用
@@ -41,6 +42,7 @@ const SUMMARY: Record<ErrorClass, string> = {
   billing: "账户欠费或额度用完：充值或换一个模型后再试（重试没用）",
   context_overflow: "上下文超出了模型窗口：先压缩再试",
   request_too_large: "请求体过大（多半是图片或很长的工具结果）：先压缩再试",
+  image_too_large: "有张图超过了模型的单张上限：会把图压小后自动重发",
   timeout: "上游或网关超时：会稍后自动重试",
   server: "provider 服务端出错：会稍后自动重试",
   bad_request: "请求被拒绝（参数或模型名不对）：重试没用",
@@ -77,8 +79,25 @@ function parseError(raw: unknown): Parsed {
   const e = (o.error && typeof o.error === "object" ? o.error : o) as Record<string, any>;
   const str = (x: unknown) => (x === undefined || x === null ? "" : String(x));
   const code = str(e.code ?? o.code ?? e.error_code);
-  const type = str(e.type ?? e.status ?? o.status ?? "");
-  const message = str(e.message ?? o.message ?? e.msg ?? (typeof o.error === "string" ? o.error : ""));
+  let type = str(e.type ?? e.status ?? o.status ?? "");
+  let message = str(e.message ?? o.message ?? e.msg ?? (typeof o.error === "string" ? o.error : ""));
+  // OpenRouter 转发上游报错：外层只有一句「Provider returned error」，真正的原因在 error.metadata.raw（可能又是一层 JSON）。
+  // 拼进来，超窗 / 欠费 / 鉴权才分得出来，界面上也才有人话。
+  const upstreamRaw = e.metadata && typeof e.metadata === "object" ? (e.metadata as Record<string, unknown>).raw : undefined;
+  if (typeof upstreamRaw === "string" && upstreamRaw) {
+    let inner = upstreamRaw;
+    try {
+      const j = JSON.parse(upstreamRaw);
+      const ie = j && typeof j === "object" ? (j.error && typeof j.error === "object" ? j.error.message : (j.message ?? j.error)) : undefined;
+      if (typeof ie === "string" && ie) inner = ie;
+      // 内层的类型也带出来（外层没有时）：Gemini 的每分钟限流正文写着「check your plan and billing details」，
+      // 要靠它的 RESOURCE_EXHAUSTED 走专门的规则，不然会被话术判成欠费——不重试，还会叫停整个工作流。
+      if (!type && j && typeof j === "object" && j.error && typeof j.error === "object") type = str(j.error.status ?? j.error.type);
+    } catch {
+      /* 不是 JSON：原文就是原因 */
+    }
+    message = `${message}：${inner.slice(0, 300)}`;
+  }
   const schema = Boolean(code || type || message) && !html;
   return { code, type: type === "error" ? "" : type, message, schema, html };
 }
@@ -132,7 +151,8 @@ const TYPE_CLASS: Record<string, ErrorClass> = {
 function upstreamOf(headers?: Headers): string | undefined {
   if (!headers) return undefined;
   const parts: string[] = [];
-  const rid = headers.get("request-id") ?? headers.get("x-request-id") ?? headers.get("x-req-id");
+  // DeepSeek 的关联 id 只在 x-ds-trace-id 里，Kimi 订阅端点只有 x-trace-id
+  const rid = headers.get("request-id") ?? headers.get("x-request-id") ?? headers.get("x-req-id") ?? headers.get("x-ds-trace-id") ?? headers.get("x-trace-id");
   if (rid) parts.push(`request-id=${rid}`);
   const ray = headers.get("cf-ray");
   if (ray) parts.push(`cf-ray=${ray}`);
@@ -145,14 +165,20 @@ function done(cls: ErrorClass, upstream?: string): Classified {
   return { class: cls, retriable: RETRIABLE.has(cls), compress: COMPRESS.has(cls), summary: SUMMARY[cls], ...(upstream ? { upstream } : {}) };
 }
 
+// 单张图太大：OpenAI 系「model "gpt-6-astra" rejects images larger than 1048576 bytes」、Anthropic「image exceeds 5 MB maximum」、
+// 「Image size exceeds the limit」之类。整个请求体过大（413 / request_too_large）不算——那个走压缩上下文。
+const IMAGE_TOO_LARGE_RE = /\bimages?\b[^.\n]{0,60}?(?:larger than|exceeds?|too large|too big|over the (?:size )?limit)|(?:图片|图像)[^。\n]{0,20}(?:过大|太大|超过|超出)/i;
+
 // 业务码 / 类型 / 话术能定的先定（不看状态码）；定不了返回 null
 function bySemantics(p: Parsed): ErrorClass | null {
   const code = p.code.toLowerCase();
   const type = p.type.toLowerCase();
   const text = `${p.code} ${p.type} ${p.message}`;
   if (CODE_CLASS[code]) return CODE_CLASS[code];
+  if (IMAGE_TOO_LARGE_RE.test(p.message) && type !== "request_too_large") return "image_too_large";
   // Gemini 的配额用完：按分钟的文案里也写着「check your plan and billing」，只有按天的才算欠费
-  if (type === "resource_exhausted") return /per ?day/i.test(text) ? "billing" : "rate_limit";
+  // 预付费余额用完也是 RESOURCE_EXHAUSTED（HTTP 402，「Your prepayment credits are depleted」）：等多久都没用
+  if (type === "resource_exhausted") return /per ?day|credits? (are |is )?(depleted|exhausted)|prepay/i.test(text) ? "billing" : "rate_limit";
   if (BILLING_RE.test(text)) return "billing"; // 先于类型：Anthropic 的欠费是 invalid_request_error + 话术
   if (TYPE_CLASS[type]) return TYPE_CLASS[type]; // provider 自己的错误类型比话术准（request_too_large 的文案也写着 exceeds the maximum）
   if (OVERFLOW_RE.test(p.message) || code === "context_length_exceeded") return "context_overflow";
@@ -252,4 +278,47 @@ export function httpErrorEvent(res: Response, raw: string, ctx?: ErrorCtx): Erro
 // 适配器用：流里来的错误。kind 沿用各家自己的类型名（没有就 stream_error）。
 export function streamErrorEvent(kind: string, err: unknown): ErrorEvent {
   return eventOf(kind, classifyStreamError(err), err);
+}
+
+// 端点不收回传的思考字段（火山方舟这类：消息上见到 reasoning_content 就 400；也有端点不认 reasoning_details）。认法：
+// 4xx（400 / 422）、错误里点名了 reasoning_content / reasoning_details，且话术是「不认识 / 不允许 / 无效」一类。
+// 话术只看错误体里的说明文字（message / msg / detail），不看整段原文：OpenAI 兼容端点的错误外壳几乎都带
+// "type":"invalid_request_error"，按原文认会把「缺了 reasoning_content」也认成拒收。说的是「要带上 / 缺了」（DeepSeek、Kimi
+// 思考档那种）的不算——那是反过来要回传，关掉回传只会一直 400。
+// 适配器据此在这个会话里不再回传、去掉字段重发一次（providers/openai.ts）。
+const REPLAY_FIELD_RE = /reasoning[_ ]?(?:content|details)/i;
+const REPLAY_REFUSED_RE =
+  /unknown|unrecognized|not (?:allowed|permitted|supported|valid|expected)|invalid|unexpected|extra (?:field|input|parameter)s?|forbidden|additional propert|(?:must|should) not (?:be )?(?:present|set|provided|included|sent)|不支持|不合法|非法|无效|未知/i;
+const REPLAY_REQUIRED_RE = /\brequired\b|\bmissing\b|\bmust\b(?!\s+not\b)|\bneeds? to be (?:passed|provided|included)\b|缺少|缺失|必须(?!不)|必需|需要(?:传|带|提供)/i;
+
+// 错误体里给人看的说明文字：JSON 里 message / msg / detail（字符串）各层都收；不是 JSON 就用原文
+function errorWording(raw: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+  const out: string[] = [];
+  const walk = (v: unknown, depth: number): void => {
+    if (depth > 6 || !v || typeof v !== "object") return;
+    if (Array.isArray(v)) {
+      for (const x of v) walk(x, depth + 1);
+      return;
+    }
+    for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+      if (typeof x === "string" && (k === "message" || k === "msg" || k === "detail" || k === "error")) out.push(x);
+      else walk(x, depth + 1);
+    }
+  };
+  walk(parsed, 0);
+  return out.length ? out.join("\n") : typeof parsed === "string" ? parsed : raw;
+}
+
+export function rejectsReasoningReplay(status: number, raw: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  const text = String(raw ?? "");
+  if (!REPLAY_FIELD_RE.test(text)) return false; // 字段名可能只在 loc 一类的位置出现：按原文认
+  const wording = errorWording(text);
+  return !REPLAY_REQUIRED_RE.test(wording) && REPLAY_REFUSED_RE.test(wording);
 }

@@ -43,6 +43,7 @@ interface Official {
 const claude5 = { field: "output_config.effort", accepts: ["low", "medium", "high", "xhigh", "max"], tiers: ["low", "medium", "high", "xhigh", "max"], off: null };
 const OFFICIAL: Record<string, Record<string, Official>> = {
   anthropic: {
+    "claude-fable-5-2": claude5,
     "claude-opus-5-5": claude5,
     "claude-opus-5": claude5,
     "claude-sonnet-5-5": claude5,
@@ -59,7 +60,7 @@ const OFFICIAL: Record<string, Record<string, Official>> = {
   openai: Object.fromEntries(["deepseek-flash", "deepseek-v4-pro"].map((id) => [id, {
     field: "reasoning_effort",
     accepts: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
-    tiers: id === "deepseek-flash" ? ["low", "high", "max"] : ["high", "max"], // v4-pro 留在单子里只为过渡，菜单只给 high/max
+    tiers: ["low", "high", "max"], // 两个型号的 /models supported_levels 都是这三档
     aliases: { minimal: "low", medium: "high", xhigh: "high", ultra: "max" },
     off: { "thinking.type": "disabled", reasoning_effort: undefined },
     onExtras: { "thinking.type": "enabled" },
@@ -68,7 +69,16 @@ const OFFICIAL: Record<string, Record<string, Official>> = {
   // 3.8：reasoning_effort 真档位 low/medium/xhigh（默认 xhigh），high/max→xhigh、minimal→low；非法值 400（实测回包列出
   // none/minimal/low/medium/high/xhigh/max）。和 thinking_budget 不能同时给（实测 400）。关法 enable_thinking=false。
   // 3.7：没有 reasoning_effort，只有 enable_thinking + thinking_budget（token 预算，dimensio 自定三档）。
+  // 4：DashScope 实测（2026-11-17，文档未上线）：非法值回包列出 none/off/minimal/low/medium/high/xhigh/max，五档推理量逐级变多（真档位）。
   qwen: {
+    "qwen4-max": {
+      field: "reasoning_effort",
+      accepts: ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max"],
+      tiers: ["low", "medium", "high", "xhigh", "max"],
+      aliases: { minimal: "low" },
+      off: { enable_thinking: false, reasoning_effort: undefined },
+      onExtras: { enable_thinking: true, thinking_budget: undefined },
+    } satisfies Official,
     ...Object.fromEntries(["qwen3.8-max", "qwen3.8-flash"].map((id) => [id, {
       field: "reasoning_effort",
       accepts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
@@ -103,10 +113,13 @@ const OFFICIAL: Record<string, Record<string, Official>> = {
     },
     "glm-5": { field: "thinking.type", accepts: ["enabled"], tiers: ["enabled"], off: { "thinking.type": "disabled" }, switchOnly: true },
   },
-  // ── Kimi Code：kimi.com/code/docs（2026-10-09）：k3 / k3-256k / kimi-for-coding 三档 low/high/max、关不掉；
+  // ── Kimi Code：kimi.com/code/docs（2026-10-09；k3.1-pro 系 11-07 /models 实测）：k3.1-pro / k3.1-pro-highspeed / k3 / k3-256k / kimi-for-coding 三档 low/high/max、关不掉；
   // highspeed 没有档位字段（「无需配置该字段」）。
+  // K3.1 Pro：api.kimi.com/coding/v1/models 实测（2026-11-07）——k3.1-pro 与 k3.1-pro-highspeed 都声明
+  // think_efforts.valid_efforts low/high/max（default_effort high）、supports_thinking_type only（关不掉）；
+  // 文档页 kimi.com/code/docs/en/kimi-code/models.html（2026-11-07 读）。
   kimi: {
-    ...Object.fromEntries(["k3", "k3-256k", "kimi-for-coding"].map((id) => [id, {
+    ...Object.fromEntries(["k3.1-pro", "k3.1-pro-highspeed", "k3", "k3-256k", "kimi-for-coding"].map((id) => [id, {
       field: "reasoning_effort", accepts: ["low", "high", "max"], tiers: ["low", "high", "max"], off: null,
     } satisfies Official])),
     "kimi-for-coding-highspeed": { field: "reasoning_effort", accepts: [], tiers: [], off: null },
@@ -123,16 +136,16 @@ const OFFICIAL: Record<string, Record<string, Official>> = {
   // 4 Argon：官方 thinking 页未单列，以真打为准（2026-10-13，dev API + Vertex 双通道）：LOW/MEDIUM/HIGH 收，MINIMAL 400，
   // Vertex 拒 thinkingBudget。
   gemini: {
+    // Hydrogen / Neon：2026-12-02 Vertex 实测 XHIGH 收、MINIMAL 400
+    "gemini-4-neon": { field: "generationConfig.thinkingConfig.thinkingLevel", accepts: ["LOW", "MEDIUM", "HIGH", "XHIGH"], tiers: ["LOW", "MEDIUM", "HIGH", "XHIGH"], off: null, onExtras: { "generationConfig.thinkingConfig.thinkingBudget": undefined } },
+    "gemini-4-hydrogen": { field: "generationConfig.thinkingConfig.thinkingLevel", accepts: ["LOW", "MEDIUM", "HIGH", "XHIGH"], tiers: ["LOW", "MEDIUM", "HIGH", "XHIGH"], off: null, onExtras: { "generationConfig.thinkingConfig.thinkingBudget": undefined } },
     "gemini-4-argon": { field: "generationConfig.thinkingConfig.thinkingLevel", accepts: ["LOW", "MEDIUM", "HIGH"], tiers: ["LOW", "MEDIUM", "HIGH"], off: null, onExtras: { "generationConfig.thinkingConfig.thinkingBudget": undefined } },
     "gemini-3.5-flash": { field: "generationConfig.thinkingConfig.thinkingLevel", accepts: ["MINIMAL", "LOW", "MEDIUM", "HIGH"], tiers: ["MINIMAL", "LOW", "MEDIUM", "HIGH"], off: null, onExtras: { "generationConfig.thinkingConfig.thinkingBudget": undefined } },
     "gemini-3.1-pro-preview": { field: "generationConfig.thinkingConfig.thinkingLevel", accepts: ["LOW", "MEDIUM", "HIGH"], tiers: ["LOW", "MEDIUM", "HIGH"], off: null, onExtras: { "generationConfig.thinkingConfig.thinkingBudget": undefined } },
     "gemini-2.5-flash": { field: "generationConfig.thinkingConfig.thinkingBudget", accepts: ["512", "-1", "24576"], tiers: ["512", "-1", "24576"], off: { "generationConfig.thinkingConfig.thinkingBudget": 0 } },
   },
-  // ── 本机 llama.cpp：档位以 GGUF 里的 chat template 为准，local-effort-contract.test.ts 读模板本身对照；这里只核名实。
-  local: Object.fromEntries(["qwen3.8-27b", "strata-orca"].map((id) => [id, {
-    field: "chat_template_kwargs.reasoning_effort", accepts: ["low", "medium", "xhigh"], tiers: ["low", "medium", "xhigh"],
-    off: { "chat_template_kwargs.enable_thinking": false, "chat_template_kwargs.reasoning_effort": undefined },
-  } satisfies Official])),
+  // 本机模型（llama.cpp / Strata）12-04 起是 bridge 插件「本机模型」，不在内置目录里：档位写法由插件按型号登记（施工契约 2.4），
+  // 对照模板的契约测试跟着搬进了插件。
 };
 
 function get(obj: any, path: Path): unknown {

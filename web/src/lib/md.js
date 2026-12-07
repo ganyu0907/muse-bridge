@@ -4,6 +4,7 @@ import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { mdState } from './mdState.svelte.js';
 import { t as tt, lang } from './i18n.js';   // 本文件循环变量多叫 t（表格/列表节点），翻译函数用别名
+import { repairTail } from './mdStream.js';
 
 marked.setOptions({ gfm: true, breaks: true });
 
@@ -255,6 +256,24 @@ export function renderMarkdown(src) {
   return out;
 }
 
+// —— 流式末块渲染（Thread 正在吐字的最后一块）——
+// 先过 mdStream.repairTail 修补写头（半截表格 / 围栏 / 强调 / 链接先扣住或补齐，见该文件），再渲染。
+// 不进上面的主缓存：流式中途每批一个新字符串、只用一次，塞进去会把历史消息的渲染结果挤掉；
+// 只留几条小缓存，挡住「同一字符串因别的依赖变动被模板重算」那几次。
+// 代码块末尾 marked 自带一个隐形换行：每来一个字它就被往后挤一位，吐字引擎按可见字序号显形，
+// 这一位会让新字跳过渐入直接实体——去掉它（<pre> 末尾单个换行本来就不占行，视觉无差别）。
+const streamCache = new Map();
+export function renderStreamingMarkdown(src) {
+  if (!src) return '';
+  const key = mdState.epoch + '\u0001' + lang() + '\u0001' + src;
+  const hit = streamCache.get(key);
+  if (hit !== undefined) return hit;
+  const out = renderUncached(repairTail(src)).replace(/\n<\/code><\/pre>/g, '</code></pre>');
+  streamCache.set(key, out);
+  if (streamCache.size > 6) streamCache.delete(streamCache.keys().next().value);
+  return out;
+}
+
 function renderUncached(src) {
   // 流式中途（或模型忘了闭合）的奇数个 ``` 会把后续内容全吞进 code block；
   // 渲染前补一个闭合 fence，让"代码块进行中"正确显示为代码块（claude.ai 同款行为）。
@@ -274,7 +293,7 @@ function renderUncached(src) {
 // 未知协议整个剥掉 href——模型交付产物最常写的就是绝对路径，于是正文链接成了点不动的死字
 //（09-28 查实：以前能点开的只有尖括号那种，靠的是 href 以 %3C 开头躲过了协议判定）。单字母不是任何
 // 可执行协议（javascript:/data:/vbscript: 都是多字母），点击本就由 onMdClick 拦进应用内预览。
-const URI_OK = /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix):|[a-z]:(?:[\\/]|%5c)|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i;
+const URI_OK = /^(?:(?:(?:f|ht)tps?|file|mailto|tel|callto|sms|cid|xmpp|matrix):|[a-z]:(?:[\\/]|%5c)|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i;
 
 // 净化后的树只走一趟 DOM，表格滚动壳与代码块复制按钮一起套。
 function decorate(clean) {

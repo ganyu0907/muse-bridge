@@ -18,7 +18,7 @@
 | 用量额度 | 不限 | 受管理员设的额度限制 | 同左 |
 | 能用哪些 agent | 全部已开启的 | 管理员给他勾的（新账号默认只有 Claude） | 同左 |
 | 技能 / 连接器 / 插件 | 生效 | 管理员装在「全服统一」里的生效；另外能添加自己的技能（只有技能，05-customize.md「成员自己的技能」） | 同左 |
-| 自定义模型（Claude 自定义 API、dimensio 自定义服务） | 自己加，能连任意地址 | 能加自己的（只能连公网地址，不占本站额度）；还能用管理员「共享给成员」的（用管理员的 Key、计入额度，看不到地址和 Key） | 同左 |
+| 自定义模型（模型中心的服务；成员是自己的「我的服务」和 dimensio 自定义服务） | 在模型中心加，能连任意地址 | 能加自己的（只能连公网地址，不占本站额度）；还能用管理员「共享给成员」的（用管理员的 Key、计入额度，看不到地址和 Key） | 同左 |
 | 服务端控制台、「额度与注册」、订阅号池、agent 开关、扩展里的连接器 / 插件 / 功能扩展 | 有 | 没有 | 没有 |
 
 - 界面上的叫法：设置 › 账户里显示 **「管理员」**（Admin）、**「完全信任用户」**（Full trust user）或 **「普通用户」**（Standard user）；控制台里档位叫 **「完全信任」**（Full trust）和 **「普通」**（Standard）。
@@ -28,10 +28,10 @@
 
 ## 打开服务端控制台
 
-- **「设置 → 服务端控制台」**（Settings → Admin console）：在设置根页的 **「服务器」**（Server）分组里，只有管理员看得到。手机、电脑上都能打开。
+- 设置根页的 **「服务器」**（Server）一组（只有管理员看得到）就是控制台的入口：**「服务状态」**（Status）打开控制台的「总览」，**「公网访问」**（Public access）打开「服务控制」，**「成员与额度」**（Members & quotas）里的 **「管理成员」**（Manage members）、**「会话 / 续聊」**、**「定时任务」**、**「媒体」**、**「所有人的设备」**（Everyone’s devices）各打开控制台的同名页（见 07-settings.md「服务器（管理员）」）。9.35 以前根页那一行「服务端控制台」已经并进了这一组。手机、电脑上都能打开；Windows 桌面客户端里在 **「设置 → 连接与更新」**（Settings → Connection & updates）里的 **「服务端控制台」**（Admin console）一行。
 - 左边（窄屏是顶部）是各个页面：**「总览」**（Overview）、**「活跃进程」**（Active processes）、**「用户」**（Users）、**「额度与注册」**（Quotas & sign-ups）、**「会话 / 续聊」**（Sessions）、**「定时任务」**（Routines）、**「媒体」**（Media）、**「Claude 账号」**（Claude accounts）、**「设备」**、**「服务控制」**（Service）。
 - 只自己用时，「用户」页叫 **「服务账号」**（Service accounts），没有「额度与注册」。
-- 「媒体」页列的是生成的图片 / 视频这类媒体；没打开 Gemini · Vertex（见 09-vertex.md）时一般是空的。
+- 「媒体」页列的是生成的图片 / 视频这类媒体；没打开 Media Studio（见 09-media-studio.md）时一般是空的。
 
 ## 给朋友开账号
 
@@ -52,20 +52,20 @@
 - **「改密码」**（Reset password…）：给他设新密码，**他所有设备都会被踢下线**。用户忘了密码就这样处理。
 - **「停用账号」**（Disable account）/ **「启用账号」**（Enable account）：停用后他立刻被登出、在跑的对话中止，再登录提示「账号已被禁用，请联系管理员」；数据都保留。
 - **「删除」**（Delete）：弹出确认框，他会立刻被登出、在跑的对话中止，两种处理数据的方式：默认 **「连对话、文件、媒体一起删（不可恢复）」**（Also delete their chats, files, and media (can’t be undone)）；或选「数据归档」，按钮变成 **「删除并归档」**（Delete and archive）——整个目录挪进用户根下的 `_archive` 文件夹，只有管理员能找回。删掉的账号 id 不再复用，同名的人重新注册拿不到旧人的任何东西。
-- **「能用的 agent」**（Available agents）：给他勾上 Claude、dimensio。**新账号默认只有 Claude，要用 dimensio 得在这里勾上**。
+- **「能用的 agent」**（Available agents）：给他勾上 Claude、dimensio（装了 Antigravity、Codex 时也在这里勾）。**新账号默认只有 Claude，要用 dimensio 得在这里勾上**。Antigravity 和 Codex 只能开给完全信任档的成员，普通档那一行写「只能开给完全信任档」；Codex 还要管理员在它的号池里把号「共享给成员」，成员才有号可用（见 11-antigravity.md、12-codex.md）。
 - **「他允许管理员做什么」**（What they allow the admin to do）：只读地显示他在自己设置里允许了哪几项（看对话内容 / 代聊与代答 / 看他的电脑）。
 - 额度：**「调整额度」**（Edit quota）单独给他设每天 / 7 天的轮数和花费上限；空着 = 跟默认，填 0 = 对他不限。
 
 ## 额度与注册
 
-控制台的 **「额度与注册」**（Quotas & sign-ups）页（多人用模式才有）。注册开关和默认额度在「服务器」分组的 **「设置 → 额度与注册」**（Settings → Quotas & sign-ups）里也能改，手机上更方便。
+控制台的 **「额度与注册」**（Quotas & sign-ups）页（多人用模式才有）。注册开关、默认额度和换日时区在设置根页「服务器」一组的 **「设置 → 成员与额度」**（Settings → Members & quotas）里也能改，手机上更方便（Windows 桌面客户端里是左栏的「额度与注册」分区）。
 
 - **「凭邀请码注册」**（Invite-code sign-ups）开关，默认开。关掉后只有管理员能直接建账号。
 - **「注册用户的默认额度」**（Default quotas for registered users）：每天最多几轮、最近 7 天最多几轮、每天 / 7 天最多花多少（美元），全服同时最多几轮；控制台里还有每人同时最多几轮、每人最多几条启用中的定时任务。留空或 0 = 不限。花费按 API 价估算，不是真花出去的钱（大家用的是订阅）。
 - 「每天」按哪个时区换日（Time zone for daily resets），默认北京时间。
-- **「成员能用的高消耗功能」**（High-cost features for members），只在控制台里：**「快速模式（fast）」**（Fast mode）、Ultracode、**「1M 上下文」**（1M context）几个开关。只管注册账号，管理员自己不受限；关掉的功能成员那边按钮还在，但发出去会按关着的处理（比如勾了 Ultracode 也只按所选深度跑）。页面上图片 / 视频这类媒体的额度在这台 Muse 上用不到。
+- **「成员能用的高消耗功能」**（High-cost features for members），只在控制台里：**「快速模式（fast）」**（Fast mode）、Ultracode、**「1M 上下文」**（1M context）几个开关。只管注册账号，管理员自己不受限；关掉的功能成员那边按钮还在，但发出去会按关着的处理（比如勾了 Ultracode 也只按所选深度跑）。页面上图片 / 视频这类媒体的开关和额度只在管理员打开了 Media Studio 时才起作用（见 09-media-studio.md）。
 - **「改用推荐值」**（Use recommended）：一键把默认额度、并发、定时任务数和这几个开关都换成给别人用的稳妥值；单独给某个人设过的额度不受影响。
-- 额度**只算 Claude**（大家共用 Claude 订阅），dimensio 不计；管理员不受限。
+- 额度**只算 Claude**（大家共用 Claude 订阅），dimensio 不计，Antigravity、Codex 也不计（它们用的是 Google / OpenAI 账号自己的额度）；管理员不受限。
 - 用户超额时，他的对话里会提示「今天的额度用完了」之类，并说明什么时候恢复、可以联系管理员。
 - 每个账号（包括管理员）同时跑的 Claude 对话有上限，这台 Muse 设的是 3 个。
 
@@ -80,12 +80,21 @@
 
 ## Claude 账号（订阅号池）
 
-服务器上配的 Claude 订阅令牌。两个地方都能管，内容一样：控制台的 **「Claude 账号」**（Claude accounts）页，和 **「设置 → Claude」** 页上的 **「订阅号池」**（Subscription Pool）（只有管理员看得到，手机上改起来更方便）。
+服务器上配的 Claude 订阅令牌。两个地方都能管，内容一样：控制台的 **「Claude 账号」**（Claude accounts）页，和 **「设置 → Claude Code → 订阅号池」**（Settings → Claude Code → Subscription Pool）（设置根页「分页」里点 Claude Code 卡片，「订阅号池」那一行点进去；只有管理员看得到，手机上改起来更方便）。
+
+号池里放几个号、在号之间轮换，以及让这台服务器上的多个人共用一份订阅，是否符合 Anthropic 的使用条款，由用户自行确认。
 
 - **「添加账号」**（Add Account），控制台里叫 **「＋ 添加账号」**（＋ Add account）：名称随便起，令牌是用户在**自己电脑上**跑 `claude setup-token` 得到的 `sk-ant-oat…`（不能在 VM 上生成，见 `../MUSE.md` 4.4）。
 - 可以加几个（比如主号、备用号），**「切到此号」**（Switch to this account）切换：从下一条回复起对所有人生效，对话不受影响。每个号显示自己的 5 小时 / 每周用量，点 **「刷新用量」**（Refresh usage）重读。
 - **「编辑账号」**（Edit account）可以换某个账号的令牌（留空表示不改）。令牌过期、Claude 报「登录已失效」时就在这里换。
-- **「额度用尽自动换号」**（Switch accounts when a limit is reached）：号池里有两个以上账号时，当前号用满就自动换到还有余量的号；打开后还能选 **「额度恢复后回到首选号」**、**「会话中无缝换号」**。
+- **套餐**：每个号旁边标着识别出的套餐（Pro / Max 5x / Max 20x / Ultra）。`setup-token` 生成的令牌读不到订阅档位，识别不准时在「编辑账号」里的 **「套餐」**（Plan）手动标一下——它影响用量环和自动换号怎么算。
+- **没有 5 小时限额的号**（比如部分 Ultra 号）：5 小时那一栏写 **「无限制」**（Unlimited），号的详情页写「这个号没有 5 小时限额」；只看每周用量。Pro 号没有 Fable 单独的额度，那一栏写「Pro 无此额度」。
+- bridge 本体号池里逐号的「重置卡」，这台 Muse 上没有（公开版不带），看不到是正常的。
+- **冻结**：号池里有两个以上账号时，可以把某个号暂时冻上——手机 / 网页上点进那个号，**「冻结」**（Freeze）一组里打开 **「冻结这个号」**（Freeze this account）；电脑上点号池里那个号行尾的雪花。可以冻 1 小时、5 小时、1 天、7 天，或一直冻到手动解冻，到点自动解冻。冻结期间这个号不接任何新请求，自动换号和智能分派也不会选它（别的号都满了也不会退回到它）；正在它上面跑的任务下一步就换到别的号；冻的正好是在用的号，会当场换到下一个没冻结的号。冻着的号额度条变灰，名字旁标着什么时候解冻。
+- **「额度用尽自动换号」**（Switch accounts when a limit is reached）：在「订阅号池」页的 **「撞上限额时」**（When you hit a usage limit）一组里，号池里有两个以上账号时才用得上。打开后下面多两项：
+  - **「分派方式」**（Routing mode）三选一：**「用满再换」**（Fill, then switch）——所有对话共用当前号，用满才一起换到余量最多的号（没改过就是这个）；**「回到首选号」**（Prefer first account）——共用列表里最靠前的可用号，主号一恢复就切回；**「智能分派」**（Smart dispatch）——每个对话（连同它的子 agent）各用一个号，开跑前估一下这一段要用多少、挑一个装得下的号，并行的任务分到不同的号；Opus 的任务优先放到 Fable 额度已用完（或没有 Fable 的 Pro 号）的号上，Fable 的任务放到 Fable 剩得最多的号上，快重置的额度先用掉。
+  - **「会话中无缝换号」**：快用满或撞墙时在两步之间换号，对话不中断。
+  - 智能分派时号池里每个号标着正在跑几个任务（没有「使用中」那一个了），下面 **「最近的分派」**（Recent dispatches）列出每个对话分到了哪个号、为什么；其它两种方式下这里是「最近的自动切换」。
 
 ## 服务控制
 
@@ -94,19 +103,20 @@
 - **「运行状态」**（Status）：在跑的对话、内存、负载、数据盘剩余、dimensio 实例数，以及部署形态和监听地址：Muse 上是服务端形态，只监听本机端口，经 Cloudflare 隧道对外。
 - **「重启服务」**（Restart service）：**「空闲时重启」**（Restart when idle）——等没人在跑对话时重启，最多等 30 分钟；或 **「立即重启」**（Restart now）——会打断正在跑的对话，记录不丢。
 - **「最近日志」**（Recent logs）：最近几百行服务日志（重启后清空），完整日志让 Muse 用 `journalctl -u bridge` 看。
-- **「服务端版本」**（Server version）那一行写着现在的版本号，下面一行是「这台是 Muse 部署：在 Muse 里说「更新 bridge」…」，没有更新按钮：在 Muse 上更新跟 Muse 说「更新」就行（`../MUSE.md` 第 6 节）。bridge 本体在这里的「一键更新」只对 Windows 安装包和 git 部署的服务端有用，Muse 上不出现。
+- **「服务端版本」**（Server version）那一行写着现在的版本号，下面一行是「这台是 Muse 部署：在 Muse 里说「更新 bridge」…」，没有更新按钮：在 Muse 上更新跟 Muse 说「更新」就行（`../MUSE.md` 第 6 节）。设置 › 关于 里「服务端更新」一组显示的也是这一行。bridge 本体在这里的「一键更新」只对 Windows 安装包和 git 部署的服务端有用，Muse 上不出现。
 
 ## 开关 agent
 
-- 设置根页的 **「Agent」**（Agents）分组里每个 agent 一行，点进去最上面是「启用 Claude」/「启用 dimensio」开关，只有管理员能改。关掉的 agent 所有人都看不到它的页面；只剩一个开着时，打开网址直接就是那一页。
-- 行尾和页头写着状态；还没配认证时有提示——Claude 是「在下面『订阅号池』里添加账号」（或让 Muse 按 `../MUSE.md` 4.4 配），dimensio 是一家模型厂商的 key 都没配（让 Muse 跑 `set-api-key`）。
-- 没装 dimensio 想加上：让 Muse 跑 `set-agents claude,dimensio`（要重新装依赖，几分钟）。别在 **「设置 → 扩展 → 功能扩展」**（Settings → Extensions → Modules）里装卸 dimensio，那会和 Muse 的部署对不上。
+- 设置根页的 **「分页」**（Pages）里每个 agent 一张卡片，点进去「启用 Claude Code」/「启用 dimensio」开关在头图下面那一组的第一行，只有管理员能改。关掉的 agent 所有人都看不到它的页面，它的卡片也从「分页」里收起（Claude Code 和 Media Studio 的卡片会留着、写「已关闭」）；要重新打开 dimensio，到 **「设置 → 扩展 → 功能扩展」**（Settings → Extensions → Modules）里把它的开关拨回来（只拨开关，别装卸）。只剩一个开着时，打开网址直接就是那一页。
+- 卡片上和页头写着一句状态（「已登录 · 本周 N%」「未登录」「没有模型服务」「已关闭」等）。开着却没配好的，根页最上面有一张待办卡，点 **「继续设置」**（Continue）进那一页；页里也有一张待办卡——Claude 是「登录以后就能用」，点「登录」添加订阅令牌（或让 Muse 按 `../MUSE.md` 4.4 配）；dimensio 是「给它一个模型服务」，点「去加」到「设置 → 模型中心」里加（见 10-model-hub.md）。
+- 没装 dimensio 想加上：让 Muse 跑 `set-agents claude,dimensio`（要重新装依赖，几分钟）。别在 **「设置 → 扩展 → 功能扩展」**（Settings → Extensions → Modules）或「分页」最后那张「添加分页」卡片里装卸 dimensio，那会和 Muse 的部署对不上。
+- 可选的 Antigravity、Codex 也一样由 Muse 加减：在现在的名单后面加 `,agy` 或 `,codex` 跑 `set-agents`（比如 `set-agents claude,dimensio,codex`），名单里去掉就是不要了；不能单独只装它们，老部署升级时也不会自动加上。都是实验性的，见 11-antigravity.md、12-codex.md。
 
 ## dimensio 在多人模式下
 
-- 每个注册账号有自己独立的 dimensio，访问范围锁在自己的文件夹。内置厂商默认用管理员配的 key；成员也可以在自己的 dimensio 设置里填自己的 key。**自定义服务和成员自己填的 key 每人各存各的**，互相看不到。
+- 每个注册账号有自己独立的 dimensio，访问范围锁在自己的文件夹。内置厂商默认用管理员配的 key；成员能用的是管理员在模型中心共享给成员的服务。现在网页上**没有地方让成员给 dimensio 填自己的 key 或加自己的服务**（以前填过的照常能用，见 03-dimensio.md），各人以前填的 key、加的服务每人各存各的，互相看不到。
 - 同时最多 4 个人在用，20 分钟不用自动停（再打开会自动启动）。
 
 ## Agent 接入（密钥）
 
-每个登录的人都能在 **「设置 → Agent 接入」**（Settings → Agent access）给自己生成 agent 密钥，密钥只带生成者本人的权限、90 天过期。成员改密码、管理员重置访问令牌，名下的密钥全部失效。细节见 07-settings.md。
+每个登录的人都能在 **「设置 → Agent 接入」**（Settings → Agent access）（根页「模型与接入」一组）给自己生成 agent 密钥，密钥只带生成者本人的权限、90 天过期。成员改密码、管理员重置访问令牌，名下的密钥全部失效。细节见 07-settings.md。

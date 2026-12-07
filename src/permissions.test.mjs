@@ -163,6 +163,9 @@ function harness(ctx, extra = {}) {
     limitReplay: extra.limitReplay === undefined ? null : extra.limitReplay, policy: extra.policy,
     turnOrigin: extra.turnOrigin ? () => extra.turnOrigin : undefined,
     unattended: extra.unattended ? () => true : undefined,
+    planFrom: extra.planFrom ? () => extra.planFrom : undefined,
+    pluginPolicy: extra.pluginPolicy || undefined,
+    autoBlock: extra.autoBlock ? () => extra.autoBlock : undefined,
   });
   return { gate, events, interrupted: () => interrupted, activity: () => activity };
 }
@@ -369,6 +372,51 @@ test('沙箱身份：始终允许的范围强制 session；没有「允许并切
   assert.equal(req.always.persistent, false);
   answer(req.qid, { decision: 'always' });
   assert.equal((await p).updatedPermissions[0].destination, 'session');
+});
+
+test('绕过权限：一张卡都不弹——CLI 还来问的直接放行，待生效的也算，自己进的计划直接批准；沙箱围栏与用户选的计划模式照旧', async () => {
+  S._resetClaudeSettingsCache();
+  S.setClaudeSettings(admin, { allowBypass: true });
+  Q.sessionQuestions.clear();
+  // 进程就在绕过权限里：受保护路径 / ask 规则来问 → 直接放行，不发卡、不亮待回答点
+  const a = harness(admin, { sid: 'sess-bp', mode: 'bypassPermissions' });
+  const r1 = await a.gate.canUseTool('Edit', { file_path: '.claude/settings.json', old_string: 'a', new_string: 'b' }, optsFor({ decisionReasonType: 'safetyCheck', blockedPath: '.claude/settings.json' }));
+  assert.equal(r1.behavior, 'allow');
+  assert.equal(a.events.length, 0);
+  assert.equal(a.gate.pending(), 0);
+  assert.ok(!Q.sessionQuestions.has('sess-bp'));
+  // 计划卡同样不挂
+  const r2 = await a.gate.canUseTool('ExitPlanMode', { plan: 'x' }, optsFor({ toolUseID: 'toolu_bp1' }));
+  assert.equal(r2.behavior, 'allow');
+  assert.deepEqual(r2.updatedPermissions, [{ type: 'setMode', mode: 'bypassPermissions', destination: 'session' }]);
+  assert.ok(!a.events.some((e) => e.type === 'plan_request'));
+  // 干活时才选的（会话记忆 = bypass，进程还是 default）：也放行
+  setChatPrefsPermissionMode(admin, 'sess-bp2', 'bypassPermissions');
+  const b = harness(admin, { sid: 'sess-bp2', mode: 'default' });
+  assert.equal((await b.gate.canUseTool('Bash', { command: 'rm -rf build' }, optsFor())).behavior, 'allow');
+  assert.equal(b.events.length, 0);
+  // Claude 自己从绕过权限进的计划模式：出计划直接批准回绕过权限；计划模式里的写请求仍不放
+  const c = harness(admin, { sid: 'sess-bp3', mode: 'plan', planFrom: 'bypassPermissions' });
+  const r3 = await c.gate.canUseTool('ExitPlanMode', { plan: 'y' }, optsFor({ toolUseID: 'toolu_bp3' }));
+  assert.equal(r3.behavior, 'allow');
+  assert.equal(r3.updatedPermissions[0].mode, 'bypassPermissions');
+  assert.equal(chatPrefsFor(admin, 'sess-bp3').permissionMode, 'bypassPermissions');
+  // 用户自己选的计划模式（没有来路）：照旧出计划卡
+  const d = harness(admin, { sid: 'sess-bp4', mode: 'plan' });
+  const p4 = d.gate.canUseTool('ExitPlanMode', { plan: 'z' }, optsFor({ toolUseID: 'toolu_bp4' }));
+  await flush();
+  assert.equal(d.events.at(-1).type, 'plan_request');
+  answer('toolu_bp4', { decision: 'reject' });
+  await p4;
+  // 沙箱身份没有绕过权限：会话记忆里写着也不放行
+  setChatPrefsPermissionMode(user, 'sess-bp5', 'bypassPermissions');
+  const e = harness(user, { sid: 'sess-bp5', mode: 'bypassPermissions' });
+  const p5 = e.gate.canUseTool('Bash', { command: 'ls' }, optsFor());
+  await flush();
+  assert.equal(e.events.at(-1).type, 'perm_request');
+  answer(e.events.at(-1).qid, { decision: 'once' });
+  await p5;
+  Q.sessionQuestions.clear();
 });
 
 test('计划审批：可选目标模式、批准 = allow + session setMode、修改 = deny 不中断、拒绝 = 中断、子 agent 直接放行', async () => {
@@ -610,4 +658,80 @@ test('无人值守的轮（会话间 / Auto-fix / 自动续跑）：审批卡等
   ac.abort();   // 收掉，别把待回答留给后面的用例
   assert.equal((await p2).interrupt, false);
   t.mock.timers.reset();
+});
+
+test('插件审批策略回 ask：绕过权限、bridge 自家只读工具都不越过它，照样弹卡；宿主策略（无人值守）直接拒', async () => {
+  S._resetClaudeSettingsCache();
+  S.setClaudeSettings(admin, { allowBypass: true });
+  Q.sessionQuestions.clear();
+  const asked = [];
+  const ask = async (name, input) => { asked.push(name); return { behavior: 'ask', message: '先问我' }; };
+  // 绕过权限下：本来一张卡都不弹，插件要用户本人批 → 发卡，答了「允许一次」才放行
+  const a = harness(admin, { sid: 'sess-ask1', mode: 'bypassPermissions', pluginPolicy: ask });
+  const p1 = a.gate.canUseTool('mcp__bridge__call', { op: 'chat.send', args: { agent: 'agy', message: 'hi' } }, optsFor());
+  await flush();
+  const req = a.events.find((e) => e.type === 'perm_request');
+  assert.ok(req, '绕过权限下也发了审批卡');
+  answer(req.qid, { decision: 'once' });
+  assert.equal((await p1).behavior, 'allow');
+  // bridge 自家只读操作本来免审批：插件说 ask 也弹卡
+  const b = harness(admin, { sid: 'sess-ask2', mode: 'default', pluginPolicy: ask });
+  const p2 = b.gate.canUseTool('mcp__bridge__call', { op: 'sessions.list', args: {} }, optsFor());
+  await flush();
+  const req2 = b.events.find((e) => e.type === 'perm_request');
+  assert.ok(req2);
+  answer(req2.qid, { decision: 'deny' });
+  assert.equal((await p2).behavior, 'deny');
+  // 不表态：照旧（绕过权限直接放行）
+  const c = harness(admin, { sid: 'sess-ask3', mode: 'bypassPermissions', pluginPolicy: async () => null });
+  assert.equal((await c.gate.canUseTool('mcp__bridge__call', { op: 'chat.send', args: {} }, optsFor())).behavior, 'allow');
+  assert.equal(c.events.length, 0);
+  // 宿主策略：没人能批 → 拒
+  const d = harness(admin, { sid: 'sess-ask4', policy: 'host', pluginPolicy: ask });
+  const r4 = await d.gate.canUseTool('mcp__bridge__call', { op: 'chat.send', args: {} }, optsFor());
+  assert.equal(r4.behavior, 'deny');
+  assert.equal(d.events.length, 0);
+  assert.equal(asked.length, 3);
+});
+
+// —— 第三方模型够不着自动模式（runtime/auto-mode-reach.mjs）——
+test('第三方模型：要自动就按接受编辑跑，带回 wanted / autoBlock；会话记着的「自动」不动，停放前也不切进去', async () => {
+  S._resetClaudeSettingsCache(); P._resetPermissions();
+  const R = await import('./runtime/auto-mode-reach.mjs');
+  // 只有官方接口（anthropic 协议 + api.anthropic.com，或经自家代理转官方）够得着
+  assert.equal(R.autoBlockFor(null), '');
+  assert.equal(R.autoBlockFor({ provider: { protocol: 'anthropic', baseUrl: 'https://api.anthropic.com' } }), '');
+  assert.equal(R.autoBlockFor({ provider: { protocol: 'anthropic', baseUrl: 'http://127.0.0.1:9000', upstream: 'api.anthropic.com' } }), '');
+  assert.equal(R.autoBlockFor({ provider: { protocol: 'anthropic', baseUrl: 'https://api.moonshot.cn/anthropic' } }), R.AUTO_BLOCK_THIRD_PARTY);
+  assert.equal(R.autoBlockFor({ provider: { protocol: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com' } }), R.AUTO_BLOCK_THIRD_PARTY);
+  const block = R.AUTO_BLOCK_THIRD_PARTY;
+  assert.deepEqual(P.resolveTurnMode(admin, { autoBlock: block }), { mode: 'acceptEdits', source: 'settings', wanted: 'auto', autoBlock: block });
+  assert.deepEqual(P.resolveTurnMode(admin, {}), { mode: 'auto', source: 'settings' }, '官方模型照常自动');
+  assert.deepEqual(P.resolveTurnMode(admin, { requested: 'default', autoBlock: block }), { mode: 'default', source: 'request' }, '不是自动的不动');
+  setChatPrefsPermissionMode(admin, 'sess-3p', 'auto');
+  assert.equal(P.resolveTurnMode(admin, { sessionId: 'sess-3p', autoBlock: block }).mode, 'acceptEdits');
+  assert.equal(chatPrefsFor(admin, 'sess-3p').permissionMode, 'auto', '解析不改会话记忆');
+  assert.equal(P.deferredModeFor(admin, 'sess-3p', 'acceptEdits', { autoBlock: block }), null, '停放前不把用不了的自动切进去');
+  assert.equal(P.deferredModeFor(admin, 'sess-3p', 'default', { autoBlock: block }), 'acceptEdits');
+  assert.equal(P.deferredModeFor(admin, 'sess-3p', 'acceptEdits'), 'auto', '换回官方模型的进程照常切回自动');
+});
+
+test('第三方模型：审批卡不给「切到自动」，计划卡的目标模式里没有自动', async () => {
+  Q.sessionQuestions.clear(); S._resetClaudeSettingsCache();
+  S.setClaudeSettings(admin, { allowBypass: true });
+  const { gate, events } = harness(admin, { sid: 'sess-3p-gate', autoBlock: 'third_party_model' });
+  const p1 = gate.canUseTool('Bash', { command: 'ls' }, optsFor());
+  await flush();
+  assert.equal(events.at(-1).type, 'perm_request');
+  assert.equal(events.at(-1).canAuto, false);
+  answer(events.at(-1).qid, { decision: 'once' }); await p1;
+  const p2 = gate.canUseTool('ExitPlanMode', { plan: 'x' }, optsFor({ toolUseID: 'toolu_3p_plan' }));
+  await flush();
+  const req = events.at(-1);
+  assert.deepEqual(req.accept, ['acceptEdits', 'bypassPermissions']);
+  assert.equal(req.trust, 'acceptEdits');
+  // 老客户端照样点了「自动」：按主推的那档批
+  answer(req.qid, { decision: 'accept', mode: 'auto' });
+  const r = await p2;
+  assert.deepEqual(r.updatedPermissions, [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }]);
 });

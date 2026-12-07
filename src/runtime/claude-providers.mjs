@@ -43,7 +43,9 @@ import { HOST_OWNER, parseOwnerKey } from './principal.mjs';
 // 型号知识（已知型号表、思考模板、档位 ID 规则）和 dimensio 的自定义服务共用：src/model-knowledge/
 import { guessKind, tableEntry, thinkingTemplate, fixKnownBaseUrl, TIER_ID_RE, MAX_TIERS, OFF_TIER_IDS } from '../model-knowledge/knowledge.mjs';
 // 插件提供的模型服务（ctx.models.provide，2026-11-01）：勾了 claude 的并进主机（勾了 members 时连成员）能用的服务，见文末「插件提供的服务」
-import { modelServices, modelServicesRev, onModelServicesChange, serviceHash } from './model-services.mjs';
+import { modelServices, modelServicesRev, modelServicesStructRev, onModelServicesChange, serviceHash } from './model-services.mjs';
+// 模型中心发布的服务：子 agent 调用策略按它真实的上游地址认 plan（subagentServiceUrl）
+import { listHubServices, HUB_PLUGIN } from './model-hub/registry.mjs';
 
 export const PROVIDERS_DIR = path.join(ROOT, 'claude-providers');
 export { HOST_OWNER };
@@ -68,14 +70,15 @@ function dirOf(owner) {
   return path.join(PROVIDERS_DIR, 'users', id);
 }
 
-export const PROTOCOLS = ['anthropic', 'openai'];
-export const AUTH_STYLES = ['x-api-key', 'bearer', 'none'];
+// gemini = Google 原生 generateContent（2026-11-13 起代理整体翻译，见 claude-providers-gemini.mjs）；goog = x-goog-api-key 头
+export const PROTOCOLS = ['anthropic', 'openai', 'gemini'];
+export const AUTH_STYLES = ['x-api-key', 'bearer', 'goog', 'none'];
 export const THINKING_KINDS = ['none', 'budget', 'adaptive', 'effort'];
 // 服务级「思考」策略：auto 跟随会话里选的档位（没选用默认档）；off 一律用「关闭」档（没有就不发）；on 没选时用默认档、没默认用最高档。
 export const THINKING_MODES = ['auto', 'off', 'on'];
 export const MAX_TOKENS_FIELDS = ['max_tokens', 'max_completion_tokens'];
 export const MODEL_KINDS = ['chat', 'other'];
-const SOURCES = new Set(['api', 'table', 'probe', 'guess', 'default', 'user']);
+const SOURCES = new Set(['api', 'table', 'public', 'probe', 'guess', 'inherit', 'default', 'user']);
 export { TIER_ID_RE };
 
 const ID_RE = /^p-[0-9a-f]{6,12}$/;
@@ -83,7 +86,7 @@ const MODEL_ID_RE = /^[\w.:\/@+-]{1,200}$/;
 const HEADER_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
 const FIELD_RE = /^[A-Za-z_][\w-]{0,40}(?:\.[A-Za-z_][\w-]{0,40}){0,4}$/;
 // 鉴权与逐跳头由代理自己管，自定义头不许覆盖它们。
-const RESERVED_HEADERS = new Set(['host', 'content-length', 'connection', 'transfer-encoding', 'x-api-key', 'authorization', 'anthropic-version', 'content-type', 'accept-encoding']);
+const RESERVED_HEADERS = new Set(['host', 'content-length', 'connection', 'transfer-encoding', 'x-api-key', 'x-goog-api-key', 'authorization', 'anthropic-version', 'content-type', 'accept-encoding']);
 
 // 常用厂商预设：只给地址、协议、鉴权方式和兼容默认值；型号一律以「拉取模型列表」为准（各家改得勤）。
 // modelsUrl：Anthropic 端点下没有 /v1/models 的厂商，拉模型列表改去这里（小米、DeepSeek 一类）。
@@ -99,6 +102,7 @@ export const PRESETS = Object.freeze([
   { id: 'mimo-plan', name: '小米 MiMo Token Plan', note: '套餐', protocol: 'anthropic', baseUrl: 'https://token-plan-cn.xiaomimimo.com/anthropic', authStyle: 'x-api-key' },
   { id: 'openrouter', name: 'OpenRouter', protocol: 'openai', baseUrl: 'https://openrouter.ai/api/v1', authStyle: 'bearer' },
   { id: 'siliconflow', name: '硅基流动', protocol: 'openai', baseUrl: 'https://api.siliconflow.cn/v1', authStyle: 'bearer' },
+  { id: 'gemini', name: 'Google Gemini', note: 'AI Studio 的 Key', protocol: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', authStyle: 'goog' },
   { id: 'openai', name: 'OpenAI', protocol: 'openai', baseUrl: 'https://api.openai.com/v1', authStyle: 'bearer', compat: { maxTokensField: 'max_completion_tokens' } },
   { id: 'local', name: '本机模型', note: 'Ollama / llama.cpp / LM Studio', protocol: 'openai', baseUrl: 'http://127.0.0.1:11434/v1', authStyle: 'none', compat: { useProxy: false } },
 ]);
@@ -318,7 +322,7 @@ export function normalizeProvider(input, prev = null) {
     shared: p.shared === true,
     protocol,
     baseUrl: normalizeBaseUrl(p.baseUrl),
-    authStyle: oneOf(p.authStyle, AUTH_STYLES, protocol === 'openai' ? 'bearer' : 'x-api-key'),
+    authStyle: oneOf(p.authStyle, AUTH_STYLES, protocol === 'openai' ? 'bearer' : protocol === 'gemini' ? 'goog' : 'x-api-key'),
     headers: normalizeHeaders(p.headers),
     timeoutSec: int(p.timeoutSec, 10, 1800, '超时') ?? 600,
     retries: int(p.retries, 0, 5, '重试次数') ?? 2,
@@ -391,28 +395,54 @@ function changed(owner) { for (const fn of listeners) { try { fn(owner); } catch
 /** 已经读进内存的 owner（fast 探测结论变了要推给这些人）。 */
 export const loadedOwners = () => [...regs.keys()];
 // 插件服务变了也要换签名（下一条消息冷起 CLI，env 里的输出上限 / 模型名跟着换）
-export function providersRev(owner) { const r = load(owner).rev, pr = modelServicesRev(); return pr ? `${r}+${pr}` : r; }
+// 插件服务只按「结构」版本号算（modelServicesStructRev）：本机模型加载 / 卸载只翻 loaded，不该让 Claude 会话冷起
+export function providersRev(owner) { const r = load(owner).rev, pr = modelServicesStructRev(); return pr ? `${r}+${pr}` : r; }
 export function getProvider(id, owner) { return load(owner).providers.find((p) => p.id === id) || null; }
 
 // —— 插件提供的服务（ctx.models.provide，src/runtime/model-services.mjs）——
 // 只在内存里：id = p-<10 位哈希>（随插件与服务 id 固定，和随机的 8 位 id 不会撞），owner = 主机（代理按主机取 Key、不查公网），
 // 带 plugin = { id, name }。getProvider 不认它（设置里的编辑器改 / 删 / 测试都够不着），findProvider / usableProviders 认。
 let pluginCache = { rev: -1, list: [], keys: new Map() };
+/**
+ * 一条插件服务（modelServices 的记录）→ Claude 形状的服务对象：{ provider（normalizeProvider 的结果，带 owner / plugin / members / upstream）| null,
+ * skipped（不合 Claude 规则、跳过的模型 id）, error（整条用不了的原因）}。agy 的外接模型也经它规整（翻译复用这边的参数改写，见 modules/agy/server/byok/）。
+ */
+export function providerFromModelService(s) {
+  const id = 'p-' + serviceHash(s.plugin, s.sid, 10);
+  // 逐个先过一遍 Claude 自己的模型规则（id 字符集更严、上下文 / 输出上限有范围）：不合的只跳过它自己，
+  // 不然 normalizeProvider 一抛整条服务都没了（模型中心一个服务常有几十个模型，一个怪 id 不该连累全部）
+  const models = [], skipped = [];
+  for (const m of s.models) {
+    const mm = { enabled: true, kind: 'chat', ...m };
+    try { normalizeModel(mm, models.length, s.protocol); models.push(mm); } catch { skipped.push(m.id); }
+  }
+  if (!models.length) return { provider: null, skipped, error: '' };
+  try {
+    const p = normalizeProvider({
+      id, name: s.name, note: `插件 · ${s.pluginName}`, protocol: s.protocol, baseUrl: s.baseUrl, authStyle: s.authStyle, headers: s.headers,
+      timeoutSec: s.timeoutSec, retries: s.retries ?? 1, models, defaultModel: s.defaultModel,
+      // 上游是官方 Anthropic（经模型中心网关）：按官方预设算，isOfficial 才认（1 小时缓存、metadata、fast）
+      ...(s.upstream === 'api.anthropic.com' && s.protocol === 'anthropic' ? { preset: 'anthropic' } : {}),
+      compat: { useProxy: false, ...s.compat },
+    });
+    // 本机模型（12-04）：normalizeModel 不认 local / loaded，按 id 补回去（代理据此放宽 CLI 的流空闲上限，子 agent 候选据此记成本 0）
+    const flags = new Map(s.models.filter((m) => typeof m.local === 'boolean' || typeof m.loaded === 'boolean')
+      .map((m) => [m.id, { ...(typeof m.local === 'boolean' ? { local: m.local } : {}), ...(typeof m.loaded === 'boolean' ? { loaded: m.loaded } : {}) }]));
+    const pm = flags.size ? { ...p, models: p.models.map((m) => (flags.has(m.id) ? { ...m, ...flags.get(m.id) } : m)) } : p;
+    return { provider: { ...pm, owner: HOST_OWNER, plugin: { id: s.plugin, name: s.pluginName }, members: s.members, ...(s.upstream ? { upstream: s.upstream } : {}) }, skipped, error: '' };
+  } catch (e) { return { provider: null, skipped, error: String(e?.message || e) }; }
+}
 function pluginProviders() {
   const r = modelServicesRev();
   if (pluginCache.rev === r) return pluginCache.list;
   const list = [], keys = new Map();
   for (const s of modelServices('claude')) {
-    const id = 'p-' + serviceHash(s.plugin, s.sid, 10);
-    try {
-      const p = normalizeProvider({
-        id, name: s.name, note: `插件 · ${s.pluginName}`, protocol: s.protocol, baseUrl: s.baseUrl, authStyle: s.authStyle, headers: s.headers,
-        timeoutSec: s.timeoutSec, retries: 1, models: s.models.map((m) => ({ enabled: true, kind: 'chat', ...m })), defaultModel: s.defaultModel,
-        compat: { useProxy: false, ...s.compat },
-      });
-      list.push({ ...p, owner: HOST_OWNER, plugin: { id: s.plugin, name: s.pluginName }, members: s.members });
-      keys.set(id, s.apiKey);
-    } catch (e) { console.error(`[claude-providers] 插件 ${s.plugin} 的模型服务「${s.name}」不可用：`, e?.message || e); }
+    const { provider, skipped, error } = providerFromModelService(s);
+    if (skipped.length) console.error(`[claude-providers] 插件 ${s.plugin} 的模型服务「${s.name}」里 ${skipped.length} 个模型不合 Claude 的规则，已跳过：${skipped.slice(0, 5).join('、')}`);
+    if (error) console.error(`[claude-providers] 插件 ${s.plugin} 的模型服务「${s.name}」不可用：`, error);
+    if (!provider) continue;
+    list.push(provider);
+    keys.set(provider.id, s.apiKey);
   }
   pluginCache = { rev: r, list, keys };
   return list;
@@ -559,7 +589,10 @@ export function customEffortOk(modelId, e, owner) {
 // 还没探出来（刚加的服务、网络错）先按实测表：2026-10-23 真 key 逐个打，Opus 5.5 / 5 / 4.8 / 4.6 回 200；
 // Opus 4.7、Fable 5 / 5.1、Sonnet、Haiku 回 400。订阅号那条路（CLI settings.fastMode）的支持表在 capabilities.mjs，两边不一样。
 // Fable 5.2（2026-11-09）按官方文档支持 fast（$16/$80），先进表，真探测结果照旧盖过它。
-const API_FAST = new Set(['claude-fable-5-2', 'claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8', 'claude-opus-4-6']);
+// 2026-11-13：去掉 Opus 4.6（带 speed 也回 200，但官方写明按标准速度跑，usage.speed 是 standard——开关是假的）
+// 与 Opus 4.8（fast 已弃用，2026-11-30 移除，之后带 speed 直接报错）。
+const API_FAST = new Set(['claude-fable-5-2', 'claude-opus-5-5', 'claude-opus-5']);
+const FAST_NEVER = new Set(['claude-opus-4-8', 'claude-opus-4-6']);
 const FAST_HOSTS = new Set(['api.anthropic.com']);
 const isFirstPartyHost = (u) => { try { return FAST_HOSTS.has(new URL(u).hostname); } catch { return false; } };
 export function _fastHostForTests(h) { FAST_HOSTS.add(h); }
@@ -569,7 +602,15 @@ let fastProbes = null;   // 型号 id → { ok, at }（官方 API 上型号支�
 const probes = () => (fastProbes ||= (() => { const j = readJson(FAST_FILE, {}); return j && typeof j === 'object' && !Array.isArray(j) ? j : {}; })());
 const bareId = (id) => String(id).replace(/\[1m\]$/i, '');
 /** 这个服务能不能开 fast：Anthropic 协议 + 官方 api.anthropic.com。 */
-export const fastCapableProvider = (p) => !!(p && p.protocol === 'anthropic' && isFirstPartyHost(p.baseUrl));
+// 请求真到 Anthropic 官方接口的服务（官方 key 直连 / 经自家代理转官方）。自动模式的安全检查只在官方接口上跑，
+// 别的服务上自动模式会把每个要检查的动作都拒掉（runtime/auto-mode-reach.mjs）
+export const firstPartyProvider = (p) => !!(p && p.protocol === 'anthropic' && (isFirstPartyHost(p.baseUrl) || FAST_HOSTS.has(p.upstream)));
+export const fastCapableProvider = firstPartyProvider;
+/** 这个服务的请求实际发到哪台主机：模型中心发布的看它给的上游，自己填地址的看地址。 */
+export function upstreamHost(p) {
+  if (p && p.upstream) return p.upstream;
+  try { return new URL(p.baseUrl).hostname.toLowerCase(); } catch { return ''; }
+}
 /** 探测结果：true / false；null = 没探过或过期（该探了）。 */
 export function fastProbe(modelId) {
   const r = probes()[bareId(modelId)];
@@ -586,7 +627,7 @@ export function recordFastProbe(modelId, ok) {
 export function _resetFastProbesForTests(map = {}) { fastProbes = map; }
 /** 这个自定义模型能不能开 fast：官方 API 服务上、探测说支持（没探出来按实测表）。 */
 export function customSupportsFast(provider, model) {
-  if (!fastCapableProvider(provider) || !model) return false;
+  if (!fastCapableProvider(provider) || !model || FAST_NEVER.has(bareId(model.id))) return false;   // FAST_NEVER：落盘的旧探测结果（4.6 的「200 即支持」）也不认
   const probed = fastProbe(model.id);
   return probed ?? API_FAST.has(bareId(model.id));
 }
@@ -612,6 +653,11 @@ export function customModelsView(owner) {
         efforts: (m.efforts || []).map((t) => ({ id: t.id, name: t.name })), effortDefault: m.effortDefault || '', alwaysThinks: !!m.alwaysThinks,
         isDefault: p.defaultModel === m.id, hidden: p.showInPicker === false,
         fast: customSupportsFast(p, m),
+        // 自动模式用不了（安全检查只在官方接口上跑）：权限模式菜单据此把「自动」置灰
+        ...(firstPartyProvider(p) ? {} : { noAuto: true }),
+        // 本机模型（插件标了 local）：菜单行小字写「已加载 / 用时加载」。这份清单只给前端菜单（hello 与总线 claude.providers），
+        // 不进系统提示（那边是 subagentModelCatalog，只带 local），所以 loaded 放这里不碍会话签名与提示缓存
+        ...(m.local === true ? { local: true, loaded: !!m.loaded } : {}),
       });
     }
   }
@@ -639,8 +685,10 @@ export function resolveSubagentModel(name, owner) {
   return hits.length === 1 ? hits[0] : null;
 }
 
-/** 可派给子 agent 的模型清单（系统提示里列给 Claude）：[{ name, label, provider, contextWindow, vision, efforts }]。 */
+/** 可派给子 agent 的模型清单（系统提示里列给 Claude）：[{ name, label, provider, contextWindow, vision, efforts, pid }]（pid = 服务 id）。 */
 export function subagentModelCatalog(owner) {
+  // 本机模型（插件标了 local）：照常列上、带 local（成本记 0，阶梯只在没有云端模型够得着时才挑它，见 model-ratings ladderOf）。
+  // 不按 loaded 筛：这份清单进系统提示，加载 / 卸载一翻就改提示词，主机上所有会话的提示缓存全失效；没加载的模型路由会按需加载
   const all = chatModels(owner);
   const count = new Map();
   for (const x of all) { const k = x.model.id.toLowerCase(); count.set(k, (count.get(k) || 0) + 1); }
@@ -648,7 +696,38 @@ export function subagentModelCatalog(owner) {
     name: count.get(m.id.toLowerCase()) > 1 ? customModelId(p.id, m.id) : m.id,
     label: m.label || m.id, provider: p.name, contextWindow: m.contextWindow || 0, vision: !!m.vision,
     efforts: (m.efforts || []).map((t) => t.id),
+    pid: p.id,
+    ...(m.local === true ? { local: true } : {}),
   }));
+}
+
+// —— 子 agent 调用策略的成本口径（runtime/model-ratings.mjs）：服务的真实上游地址 ——
+// 第三方服务按真实地址认 plan（runtime/dispatch-chart.mjs 的 planOfBaseUrl）。模型中心发布的服务（插件 model-hub）在这里的 baseUrl
+// 是本机网关，要回模型中心取它自己的地址：各线路地址不一致时取第一条启用的线路（线路地址空 = 用服务的）。
+// 模型中心的服务视图要解密钥、读目录，按插件服务的 rev 缓存一份 id → 地址（模型中心每次改动都会重新发布，rev 跟着变）。
+let hubUrlCache = { rev: -1, map: null };
+function hubRealUrls() {
+  const r = modelServicesRev();
+  if (hubUrlCache.rev === r && hubUrlCache.map) return hubUrlCache.map;
+  const map = new Map();
+  try {
+    for (const h of listHubServices()) {
+      const line = (h.lines || []).find((l) => l && l.enabled !== false);
+      map.set(h.id, (line && line.baseUrl) || h.baseUrl || '');
+    }
+  } catch (e) { console.error('[claude-providers] 读不出模型中心的服务地址：', e?.message || e); }
+  hubUrlCache = { rev: r, map };
+  return map;
+}
+
+/** 服务 id → 它真实的上游地址（模型中心的服务回模型中心里填的地址）；找不到服务 / Vertex 这类没有固定地址的 → null。 */
+export function subagentServiceUrl(providerId, owner) {
+  if (typeof providerId !== 'string' || !providerId) return null;
+  const p = findProvider(providerId, ownerOf(owner));
+  if (!p) return null;
+  if (!p.plugin || p.plugin.id !== HUB_PLUGIN) return p.baseUrl || null;
+  const s = modelServices('claude').find((x) => x.plugin === HUB_PLUGIN && 'p-' + serviceHash(x.plugin, x.sid, 10) === p.id);
+  return (s && hubRealUrls().get(s.sid)) || null;   // Vertex（vertex-c / vertex-d）不在模型中心的服务列表里 → null
 }
 
 export function _resetProvidersForTests() { regs.clear(); }

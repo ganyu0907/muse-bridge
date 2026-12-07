@@ -102,6 +102,8 @@ if ((!TOKEN || TOKEN.length < 16) && !TOKEN_HASH) {
 // `claude setup-token`. The query subprocess inherits process.env, so setting
 // it here is enough. An empty ANTHROPIC_API_KEY in the environment confuses
 // auth resolution, so drop it.
+// 令牌只经环境变量给（config.json 里没有同一个）：号池播种时只在内存里用、不写进 config.json（runtime/claude-account.mjs）
+export const OAUTH_ENV_ONLY = !!process.env.CLAUDE_CODE_OAUTH_TOKEN && process.env.CLAUDE_CODE_OAUTH_TOKEN !== String(config.oauthToken || '');
 export const OAUTH = process.env.CLAUDE_CODE_OAUTH_TOKEN || config.oauthToken || '';
 if (OAUTH) process.env.CLAUDE_CODE_OAUTH_TOKEN = OAUTH;
 if (process.env.ANTHROPIC_API_KEY === '') delete process.env.ANTHROPIC_API_KEY;
@@ -133,13 +135,13 @@ export const API_KEY_SOURCE = API_KEY_FROM_CONFIG ? 'config'
 // 调用统统 "Native CLI binary not found"。binary 版本升级由我们手动控制（npm update）。
 process.env.DISABLE_AUTOUPDATER = '1';
 
-// Codex CLI binary. On this box codex is the OpenAI *desktop app* build, not the
-// `npm i -g @openai/codex` package resolveCodex() hunts for — so point CODEX_BIN
-// at the real exe (config.toml's CODEX_CLI_PATH). The path carries a version hash
-// that changes on codex updates, so it's config-driven, not hardcoded. The codex
-// subprocess inherits process.env, so setting it here is enough.
-export const CODEX_BIN = process.env.CODEX_BIN || config.codexBin || '';
+// Codex CLI 程序的显式指定（config.json 的 codexBin 或环境变量）。桌面版的路径带版本哈希，
+// 更新后旧目录会被删掉；只有文件还在才写进 process.env，否则留空让 Codex 扩展自己按顺序找，
+// 免得一个失效路径传给所有子进程。
+const CODEX_BIN_WANTED = process.env.CODEX_BIN || config.codexBin || '';
+export const CODEX_BIN = CODEX_BIN_WANTED && existsSync(CODEX_BIN_WANTED) ? CODEX_BIN_WANTED : '';
 if (CODEX_BIN) process.env.CODEX_BIN = CODEX_BIN;
+else if (CODEX_BIN_WANTED) console.warn(`[config] CODEX_BIN 指向的文件不存在，已忽略：${CODEX_BIN_WANTED}`);
 
 // Gemini-via-Vertex: ADC auth (gcloud auth application-default login). Project +
 // location come from config.json / env; the phone picks a model client-side from
@@ -149,6 +151,7 @@ if (CODEX_BIN) process.env.CODEX_BIN = CODEX_BIN;
 export const VERTEX_ENV = Object.freeze({
   project: !!process.env.VERTEX_PROJECT, location: !!process.env.VERTEX_LOCATION,
   mediaLocation: !!process.env.VERTEX_MEDIA_LOCATION, apiKey: !!process.env.GEMINI_API_KEY,
+  openrouterKey: !!process.env.OPENROUTER_API_KEY,
 });
 export let VERTEX_PROJECT = process.env.VERTEX_PROJECT || config.vertexProject || '';
 export let VERTEX_LOCATION = process.env.VERTEX_LOCATION || config.vertexLocation || 'global';
@@ -157,10 +160,12 @@ export let VERTEX_LOCATION = process.env.VERTEX_LOCATION || config.vertexLocatio
 export let VERTEX_MEDIA_LOCATION = process.env.VERTEX_MEDIA_LOCATION || config.vertexMediaLocation || 'us-central1';
 // Gemini Developer API key (for models not on Vertex, e.g. lyria-3).
 export let GEMINI_API_KEY = process.env.GEMINI_API_KEY || config.geminiApiKey || '';
+// OpenRouter key：图像页的 GPT Image（caps.image.openrouter）走 OpenRouter /api/v1/images，不经 Google。
+export let OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || config.openrouterApiKey || '';
 
 // { project?, location?, mediaLocation?, apiKey? }：只改传了的项，写回 config.json（其余键原样保留）。
 // 被环境变量占着的项不写（写了也不生效，免得界面上看着改了其实没变）。
-const VERTEX_KEYS = { project: 'vertexProject', location: 'vertexLocation', mediaLocation: 'vertexMediaLocation', apiKey: 'geminiApiKey' };
+const VERTEX_KEYS = { project: 'vertexProject', location: 'vertexLocation', mediaLocation: 'vertexMediaLocation', apiKey: 'geminiApiKey', openrouterKey: 'openrouterApiKey' };
 export function setVertexConfig(v = {}) {
   let raw;
   try { raw = JSON.parse(readFileSync(CONFIG_PATH, 'utf8').replace(/^﻿/, '')); } catch (e) { throw new Error('读不了 config.json：' + ((e && e.message) || e)); }
@@ -173,6 +178,7 @@ export function setVertexConfig(v = {}) {
   if (!VERTEX_ENV.location) VERTEX_LOCATION = config.vertexLocation || 'global';
   if (!VERTEX_ENV.mediaLocation) VERTEX_MEDIA_LOCATION = config.vertexMediaLocation || 'us-central1';
   if (!VERTEX_ENV.apiKey) GEMINI_API_KEY = config.geminiApiKey || '';
+  if (!VERTEX_ENV.openrouterKey) OPENROUTER_API_KEY = config.openrouterApiKey || '';
 }
 
 // 档 2「手机即远程文件系统」总开关。手机原生侧（SAF 文件桥）就绪前默认【关】——
@@ -187,10 +193,9 @@ export const PHONE_CONTROL = process.env.BRIDGE_PHONE_CONTROL === '1' || config.
 
 
 // Claude in Chrome：让 admin 的 Claude 驱动维护者本机已登录的 Edge（装了 Claude 扩展，经账号级
-// 云中继连接）。按部署形态定默认值（DEPLOY.claudeInChromeDefault）：Windows 上的「本机桌面」形态默认【开】
-// （服务端就装在自己电脑上，浏览器也在这台——维护者的主机 task-server.vbs、桌面安装包里的本机服务端）；
-// 无界面服务器与 Docker 默认【关】（VPS 上没有自己的浏览器，开着只会让每轮白带一个 --chrome；那时浏览器归设备），
-// 包括 install-windows.ps1 装的计划任务（scripts/server/win/bridge-service.mjs 托管，BRIDGE_SUPERVISED=windows）。
+// 云中继连接）。2026-11-02 起所有部署形态默认【关】（DEPLOY.claudeInChromeDefault）：bridge 里的 agent 操作用户自己的
+// 浏览器统一走 Web Bridge（扩展连用户电脑上的桌面客户端，设备浏览器工具带 browser 参数选浏览器，见 runtime/web-bridge.mjs）——
+// Claude / Codex / dimensio 同一条路、互不抢标签。这里只留给显式打开的人。
 // 仅 admin 注入（沙箱用户/Pro/快照一律不给——那是真实登录态）。
 // 显式开关：config.json 设 "claudeInChrome": true/false，或 env BRIDGE_CLAUDE_IN_CHROME=1/0。
 export const CLAUDE_IN_CHROME = process.env.BRIDGE_CLAUDE_IN_CHROME === '1' || (process.env.BRIDGE_CLAUDE_IN_CHROME !== '0'
@@ -233,6 +238,22 @@ export function setRuntimePublicOrigin(url) {
   PUBLIC_ORIGIN = url ? String(url).replace(/\/+$/, '') : CONFIGURED_PUBLIC_ORIGIN;
 }
 export const configuredPublicOrigin = () => CONFIGURED_PUBLIC_ORIGIN;
+
+// 备用公网线路：同一台服务器的另外几个固定公网地址（比如主地址走 Cloudflare 隧道，再架一条经自己 VPS 反代进来的线路）。
+// 环境变量 BRIDGE_PUBLIC_ALT_ORIGINS（逗号分隔）/ config.json 的 publicAltOrigins（数组或逗号分隔）。
+// 只是告诉已登录的设备「这些地址后面也是我」（/api/app/server-info 地址簿的 alt）：设备换过去之前照样要 hello 验签
+// （签名绑着 Host，反代要原样传 Host），主地址连不上或明显更慢时自己换线路。分享链接等对外地址仍只用 PUBLIC_ORIGIN。
+export function parseAltOrigins(raw, primary = '') {
+  const list = Array.isArray(raw) ? raw : String(raw || '').split(',');
+  const out = [];
+  for (const item of list) {
+    let o = '';
+    try { const u = new URL(String(item || '').trim()); if (u.protocol === 'https:' || u.protocol === 'http:') o = u.origin; } catch {}
+    if (o && o !== primary && !out.includes(o)) out.push(o);
+  }
+  return out.slice(0, 4);
+}
+export const PUBLIC_ALT_ORIGINS = parseAltOrigins(process.env.BRIDGE_PUBLIC_ALT_ORIGINS || config.publicAltOrigins, CONFIGURED_PUBLIC_ORIGIN);
 
 
 // Local desktop app sets BRIDGE_NO_AUTH=1: this server instance is bound to

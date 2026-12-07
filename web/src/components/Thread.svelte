@@ -1,18 +1,21 @@
 <script>
   import { tick } from 'svelte';
-  import { chat, answerQuestion, send, rewindToMessage, attImgFallback, openSession } from '../lib/chat.svelte.js';
+  import { chat, answerQuestion, send, rewindToMessage, attImgFallback, openSession, retractSteer, forceSteer } from '../lib/chat.svelte.js';
+  import { attVideoCover } from '../lib/chat/attachments.js';
   import { IS_CSNAP } from '../lib/csnap.js';
-  import { session, settings, prefs, ui, toggleTheme } from '../lib/state.svelte.js';
+  import { session, settings, prefs, ui } from '../lib/state.svelte.js';
+  import { switchPageTheme } from '../lib/homeTheme.js';
   import { mountDrag } from '../lib/capsule.js';
-  import { renderMarkdown, streamBlocks } from '../lib/md.js';
+  import { renderMarkdown, renderStreamingMarkdown, streamBlocks } from '../lib/md.js';
   import { claudeFade } from '../lib/claudeFade.js';
   import { fmtElapsed, fmtTokens } from '../lib/format.js';
   import { fade } from 'svelte/transition';
+  import { unfold, fold, armToggle } from '../lib/transitions.js';
+  import { glyph } from '../lib/claudeIcons.js';
   import ClaudeLogo from './ClaudeLogo.svelte';
   import ClaudeWorkingMark from './ClaudeWorkingMark.svelte';
   import ClaudeSpriteMark from './ClaudeSpriteMark.svelte';
   import { markActivity, spritePhase } from '../lib/workingMark.js';
-  import ImgLightbox from './ImgLightbox.svelte';
   // 工具调用分组（含 Agent 行 / Workflow 卡，点开 TaskSheet）与模型切换/安全栅门卡——
   // 官方 /code 页同款，见 impl-contract §5（组件目录 claude/）。
   import ToolGroup from './claude/ToolGroup.svelte';
@@ -24,14 +27,16 @@
   // 拉取请求：/create-pr 提示词与 Auto-fix 的 CI 事件在转录里的样子（pr.svelte.js）
   import PrMsgCard from './claude/PrMsgCard.svelte';
   import { prEnvelope } from '../lib/pr.svelte.js';
-  import { apiUrl, mediaImgFallback } from '../lib/server.js';
   import ChatMediaImage from './claude/ChatMediaImage.svelte';
+  import ChatMediaVideo from './claude/ChatMediaVideo.svelte';   // 生成视频：海报卡，点开进查看器即播
+  import ChatMediaAudio from './claude/ChatMediaAudio.svelte';   // 生成音乐 / 语音：迷你播放条，可展开到查看器
+  import { openChatImage, openChatItem, attKey, attDescriptor, artKey, isArtImage, rectOf } from '../lib/chatGallery.js';
   import WidgetFrame from './claude/WidgetFrame.svelte';   // 对话内嵌交互图表（show_widget）
-  import { getToken } from '../lib/api.js';
-  import { openPreview } from '../lib/preview.svelte.js';
+  import { openPreview, claudeArtifactUrl, cleanFileStem } from '../lib/preview.svelte.js';
   import { dragOut, attDragSrc } from '../lib/dragOut.js';
   import { hasNativeSaveAs, interceptSave, saveToDisk } from '../lib/save.js';
   import { onMdClick } from '../lib/linkNav.js';
+  import { answerImages } from '../lib/chat/answerImages.js';   // 正文 ![](本机路径) 换成产物地址显示
   import { openDockFiles, openDock } from '../lib/dock.svelte.js';
   import { taskNoun } from '../lib/taskModel.js';
   import { t, tc, tr } from '../lib/i18n.js';
@@ -80,7 +85,7 @@
       case 'model': return t('等待 Claude…');
       case 'tools': return t('运行工具中…');
       case 'compact': return t('压缩会话中…');
-      case 'ask': return t('等待你的回答…');
+      case 'ask': return t('需要你的输入');   // 官方 /code 页 Needs your input（Zj）：提问、审批卡、计划卡都算
       case 'retry': {
         const why = RETRY_KIND[h.kind] ? RETRY_KIND[h.kind]() : t('接口出错');
         return why + ' · ' + t('重试中（{a}/{m}）', { a: h.attempt, m: h.max });
@@ -142,10 +147,6 @@
     if (sc) sc.scrollTop = t0 + (sc.scrollHeight - h0);   // 视口锚定：展开不跳动
   }
 
-  // 离线壳跨源时 <img>/<video> 标签无法加 Authorization 头、也不带 cookie，
-  // 故附 ?token=（后端 authOk 认它）。在线同源 base='' 且可走 cookie，附上无害。
-  // v='preview'：图像走 1280px 衍生图（4K 原图 ~20MB 会拖垮手机），视频/音频原样。
-  const mediaUrl = (id, v) => apiUrl('/api/vertex/media?id=' + encodeURIComponent(id) + (v ? '&v=' + v : '') + (getToken() ? '&token=' + encodeURIComponent(getToken()) : ''));
   // 媒体卡的进度 / 失败整句（种类词嵌在句中，英文语序不同，按种类各给一句）
   const mediaIng = (k, elapsed) => (k === 'image' ? t('生成图片中{elapsed}…', { elapsed }) : k === 'video' ? t('生成视频中{elapsed}…', { elapsed }) : k === 'music' ? t('生成音乐中{elapsed}…', { elapsed }) : t('生成语音中{elapsed}…', { elapsed }));
   const mediaErr = (k, error) => (k === 'image' ? t('图片生成失败：{error}', { error }) : k === 'video' ? t('视频生成失败：{error}', { error }) : k === 'music' ? t('音乐生成失败：{error}', { error }) : t('语音生成失败：{error}', { error }));
@@ -249,7 +250,12 @@
   }
   // 文件产物：有工作台定位（nav={ws,rel,open}）→ 右侧工作区打开（文件页落到父目录并
   // 自动弹出该文件的面板内预览）；算不出定位（无 shell 又在根外）→ 回落全屏沉浸查看器。
-  const openAtt = (a) => (a.nav && a.nav.open ? openDockFiles(a.nav) : openPreview({ origin: 'claude', id: a.sessionId, path: a.path, name: a.name }));
+  // 交付的图片且没有工作台定位：进会话画廊（和对话里其它图一起翻），找不到才单张打开。
+  function openAtt(a, el) {
+    if (a.nav && a.nav.open) { openDockFiles(a.nav); return; }
+    if (isArtImage(a) && openChatImage(artKey(a), el)) return;
+    openPreview({ origin: 'claude', id: a.sessionId, path: a.path, name: a.name });
+  }
   // 文件夹产物：点卡＝在右侧工作台的【工作空间视图】里打开这个目录（里面的文件逐个点开就能读），
   // 而不是整包 zip 下载——下载还在卡右边那颗按钮上。服务端算不出定位（无 shell 又在文件根外）
   // 时 nav 为空，回落成老行为（整卡即下载）。
@@ -283,8 +289,61 @@
       return true;
     }
     const sid = atts[0]?.sessionId || session.id || '';
-    if (sid && nt && nt !== '#') { openPreview({ origin: 'claude', id: sid, path: lk }); return true; }
+    if (sid && nt && nt !== '#') { locateLink(sid, lk); return true; }
     return false;
+  }
+  // 正文里的 markdown 图片（![](…)）：点图进查看器，同一段回答里能直接显示的图排成一组从点的那张翻起。
+  // 图本身包在链接里的（[![](…)](…)）让给链接；相对路径的图在页面里本来就显示不出来，按产物链接去解析。
+  const MD_IMG_EXT = /\.(png|jpe?g|gif|webp|bmp|avif|svg)$/i;
+  // 名字：地址最后一段带图片扩展名就用它；本应用的取文件接口（…/raw?name= / ?path= / ?file=）看查询参数；都没有用 alt
+  function mdImageName(img, src) {
+    let u = null;
+    try { u = new URL(src, location.href); } catch {}
+    const tail = (s) => { try { return decodeURIComponent(String(s || '')).split(/[\\/]/).pop() || ''; } catch { return ''; } };
+    const cands = u && u.protocol !== 'data:' ? [u.pathname, u.searchParams.get('name'), u.searchParams.get('path'), u.searchParams.get('file')] : [];
+    for (const c of cands) {
+      const base = tail(c).replace(/^\d{10,}-/, '');   // 上传存盘名带的时间戳前缀
+      if (MD_IMG_EXT.test(base)) return cleanFileStem(base, 80);
+    }
+    return (cleanFileStem(img.getAttribute('alt') || '', 60) || t('图片')) + '.png';
+  }
+  function onAnswerClick(e, m) {
+    const img = e.target?.closest?.('img');
+    if (img && !img.closest('a[href]') && e.currentTarget.contains(img)) {
+      // 本机路径的图（answerImages 换成了产物缩略档）：按原路径当产物链接解析——对上附件卡就进会话画廊、看原图
+      if (img.dataset.lpath) { e.preventDefault(); resolveAnswerLink(m, img.dataset.lpath); return; }
+      const raw = img.getAttribute('src') || '';
+      const shown = img.complete && img.naturalWidth > 0;
+      // 已经显示出来的图（外链 / data: / 同源地址）直接进查看器；没显示出来的路径式地址（相对路径、本机盘符路径）当产物链接解析
+      if (shown && (/^(https?:|data:image\/|blob:)/i.test(raw) || raw.startsWith('/'))) {
+        e.preventDefault();
+        const imgs = [...e.currentTarget.querySelectorAll('img')]
+          .filter((x) => !x.closest('a[href]') && !x.dataset.lpath && x.naturalWidth && /^(https?:|data:image\/|blob:|\/)/i.test(x.getAttribute('src') || ''));
+        const at = Math.max(0, imgs.indexOf(img));
+        const items = imgs.map((x, j) => {
+          const url = x.currentSrc || x.src;
+          const d = { key: 'mdimg:' + j + ':' + url.slice(0, 200), origin: 'url', kind: 'image', url, name: mdImageName(x, url) };
+          const r = j === at ? rectOf(x) : null;
+          return r ? { ...d, originRect: r } : d;
+        });
+        openPreview(items, at);
+        return;
+      }
+      if (!shown && raw && (!/^[a-z][a-z0-9+.-]*:/i.test(raw) || /^[a-z]:[\\/]/i.test(raw))) { e.preventDefault(); resolveAnswerLink(m, raw); return; }
+    }
+    onMdClick(e, (lk) => resolveAnswerLink(m, lk));
+  }
+  // 对不上附件卡的链接（扩展名不在交付表、或卡片数超限）：先问服务端它在工作空间里哪
+  // （/api/claude/artifact?locate=1，与卡片同一套 deliverNav）——能定位就和附件卡一样在右侧
+  // 工作区的文件页打开，不再一律全屏；定位不了（无 shell 又在根外 / 请求失败）才回落全屏查看器。
+  async function locateLink(sid, lk) {
+    let r = null;
+    try {
+      const res = await fetch(claudeArtifactUrl(sid, lk) + '&locate=1', { cache: 'no-store' });
+      if (res.ok) r = await res.json();
+    } catch {}
+    if (r && r.nav) { openDockFiles(r.nav); return; }
+    openPreview({ origin: 'claude', id: sid, path: (r && r.path) || lk });
   }
 
   // —— 检查点回滚（用户气泡上的 ↺）：点开就地二段确认，选「文件+对话 / 仅文件」——
@@ -305,15 +364,18 @@
     }
   }
 
-  // —— 用户消息里的图片附件 → 点开全屏灯箱（只在图片之间翻页，跳过文件附件）——
-  let lb = $state({ open: false, items: [], index: 0 });
-  function openImage(atts, clickedIdx) {
-    const imgs = (atts || []).filter((a) => a.kind === 'image' && a.url);
-    if (!imgs.length) return;
-    const start = Math.max(0, imgs.indexOf((atts || [])[clickedIdx]));
-    lb = { open: true, items: imgs, index: start };
+  // —— 用户消息 / 插话里的附件 → 统一查看器 ——
+  // 图片：进本会话画廊（所有图片按出现顺序，从点的这张开始翻；量缩略图位置给开场动画）。
+  // 其它文件：单独打开（pdf / 文档 / 音视频都有对应查看器；打不开的类型查看器会给下载）。
+  function openUserImage(a, el) {
+    if (!openChatImage(attKey(a), el)) openChatItem(attDescriptor(a), el);
   }
-  function closeLb() { lb = { open: false, items: [], index: 0 }; }
+  // 视频附件的封面来源（attVideoCover 给的候选按序试）：加载失败就换下一条，全挂了 vidSrc 给 null，气泡回落文件卡。
+  // 失败计数按附件身份记在组件里，不写回消息对象（免得进缓存后永远认定「这条封面坏了」）。
+  let vidStage = $state({});
+  const vidKey = (a) => attKey(a) + '|' + (a.vurl || '');
+  const vidSrc = (a) => { const c = attVideoCover(a, session.id); return c ? c[vidStage[vidKey(a)] || 0] || null : null; };
+  const vidFail = (a) => { const k = vidKey(a); vidStage[k] = (vidStage[k] || 0) + 1; };
 </script>
 
 <div class="thread">
@@ -328,14 +390,27 @@
       <div class="turn-user" use:skipWhen={skippable}>
         <div class="u-col">
           {#if m.attachments && m.attachments.length}
-            {@const imgCount = m.attachments.filter((x) => x.kind === 'image' && x.url).length}
+            {@const imgCount = m.attachments.filter((x) => (x.kind === 'image' && x.url) || vidSrc(x)).length}
             <div class="u-atts">
-              {#each m.attachments as a, ai}
+              {#each m.attachments as a}
                 {#if a.kind === 'image' && a.url}
                   <!-- 气泡里挂缩略图（a.thumb），原图只在点开灯箱时才拉；直播刚发出的那条
                        没有 thumb（用的是本地 blob:），回落 a.url 不受影响。 -->
-                  <button class="u-att u-img" class:single={imgCount === 1} aria-label={t('预览图片')} use:dragOut={() => attDragSrc(a)} onclick={() => openImage(m.attachments, ai)}>
+                  <button class="u-att u-img" class:single={imgCount === 1} aria-label={t('预览图片')} use:dragOut={() => attDragSrc(a)} onclick={(e) => openUserImage(a, e.currentTarget)}>
                     <img src={a.thumb || a.url} alt={a.name} loading="lazy" decoding="async" onerror={(e) => attImgFallback(e.currentTarget, a)} />
+                  </button>
+                {:else if vidSrc(a)}
+                  <!-- 视频：和图片同一套瓦片（单个按原比例、多个 120² 切图），封面＝首帧，中间一枚播放标；点开进查看器直接播 -->
+                  {@const vs = vidSrc(a)}
+                  {@const vdesc = IS_CSNAP ? null : attDescriptor(a)}
+                  <button class="u-att u-img u-vid" class:single={imgCount === 1} aria-label={t('预览 {name}', { name: a.name })} title={a.name} use:dragOut={() => attDragSrc(a)} onclick={(e) => vdesc && openChatItem(vdesc, e.currentTarget)}>
+                    {#if vs.video}
+                      <!-- svelte-ignore a11y_media_has_caption -->
+                      <video src={vs.video} muted playsinline preload="metadata" tabindex="-1" onerror={() => vidFail(a)}></video>
+                    {:else}
+                      <img src={vs.img} alt={a.name} loading="lazy" decoding="async" onerror={() => vidFail(a)} />
+                    {/if}
+                    <span class="u-play" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M9.2 6.6v10.8a.7.7 0 0 0 1.07.6l8.5-5.4a.7.7 0 0 0 0-1.2l-8.5-5.4a.7.7 0 0 0-1.07.6Z"/></svg></span>
                   </button>
                 {:else if a.kind === 'chat'}
                   <!-- 引用对话（侧栏拖进来的另一条会话）：点卡＝打开被引的那段对话；快照访客只看 -->
@@ -355,11 +430,22 @@
                       <span class="u-chat-sub">{t('在「{device}」上', { device: a.device.name || t('这台电脑') })}</span>
                     </span>
                   </div>
+                {:else if a.kind === 'folder'}
+                  <!-- 本地引用的文件夹（如侧栏工作空间拖入输入栏） -->
+                  <div class="u-att u-file" title={a.name}>
+                    <span class="u-file-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.2c0-1.5 1.2-2.7 2.7-2.7h3.4l2 2.3h6.2c1.5 0 2.7 1.2 2.7 2.7v8.3c0 1.5-1.2 2.7-2.7 2.7H6.2c-1.5 0-2.7-1.2-2.7-2.7z"/></svg></span>
+                    <span class="u-chat-col">
+                      <span class="u-file-name">{a.name}</span>
+                      <span class="u-chat-sub">{t('文件夹')}</span>
+                    </span>
+                  </div>
                 {:else}
-                  <div class="u-att u-file" use:dragOut={() => attDragSrc(a)}>
+                  <!-- 文件附件：点开 = 统一查看器（上传的走 uploads 原件；没留下来源的旧消息只剩名字，按钮置灰） -->
+                  {@const desc = IS_CSNAP ? null : attDescriptor(a)}
+                  <button class="u-att u-file u-open" disabled={!desc} title={desc ? t('预览 {name}', { name: a.name }) : a.name} use:dragOut={() => attDragSrc(a)} onclick={(e) => openChatItem(desc, e.currentTarget)}>
                     <span class="u-file-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v5h5"/><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/></svg></span>
                     <span class="u-file-name">{a.name}</span>
-                  </div>
+                  </button>
                 {/if}
               {/each}
             </div>
@@ -400,16 +486,19 @@
     {:else}
       <div class="turn-assistant" use:skipWhen={skippable}>
         {#if m.thinking.trim()}
-          <button class="think {m.thinkingOpen ? 'open' : ''}" onclick={() => (m.thinkingOpen = !m.thinkingOpen)}>
-            <span class="lbl">{m.status === 'streaming' ? 'Thinking' : tc('claude', '想法')}</span><span class="chev ic">&#xe0e2;</span>
+          <button class="think {m.thinkingOpen ? 'open' : ''}" aria-expanded={!!m.thinkingOpen} onclick={() => { armToggle(); m.thinkingOpen = !m.thinkingOpen; }}>
+            <span class="lbl">{m.status === 'streaming' ? 'Thinking' : tc('claude', '想法')}</span><span class="chev ic" aria-hidden="true">{glyph('CaretRight')}</span>
           </button>
-          {#if m.thinkingOpen}<div class="think-body sel-text">{m.thinking}</div>{/if}
+          <!-- 按高度展开 / 收起：只在点了以后播（armToggle），下标复用换了消息、流式追加都一帧到位 -->
+          {#if m.thinkingOpen}<div class="think-body sel-text" in:unfold out:fold>{m.thinking}</div>{/if}
         {/if}
 
         {#each m.segments as seg}
           {#if seg.kind === 'text'}
+            <!-- 吐字：claudeFade 先排版后显形（见 lib/claudeFade.js）；流式期间末块走 renderStreamingMarkdown
+                 （mdStream.repairTail 修补写头：表头随首行一起出、数据行整行到齐、半截语法先扣住），收轮后按原文。 -->
             <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-            {#if seg.md.trim()}<div class="answer sel-text" use:claudeFade={{ md: seg.md, live: m.status === 'streaming' }} onclick={(e) => onMdClick(e, (raw) => resolveAnswerLink(m, raw))}>{#each streamBlocks(seg, seg.md) as blk}{@html renderMarkdown(blk)}{/each}</div>{/if}
+            {#if seg.md.trim()}{@const live = m.status === 'streaming'}{@const blocks = streamBlocks(seg, seg.md)}<div class="answer sel-text" use:claudeFade={{ key: seg, live }} use:answerImages={() => m.attachments?.[0]?.sessionId || session.id || ''} onclick={(e) => onAnswerClick(e, m)}>{#each blocks as blk, bi}{@html live && bi === blocks.length - 1 ? renderStreamingMarkdown(blk) : renderMarkdown(blk)}{/each}</div>{/if}
           {:else if seg.kind === 'tools'}
             <!-- 工具调用分组：单个普通工具直接一行；多个/含 Agent·Workflow 折叠头 + 展开卡。
                  live 只在本轮流式中为真——组件据此决定流光/计时与「settled」汇总文案。 -->
@@ -419,15 +508,35 @@
             <ModelNotice {seg} />
           {:else if seg.kind === 'steer'}
             <!-- 插话（Claude 工作中按回车）：夹在这一轮回答流里的用户气泡，靠右；CLI 读到之前标「等待读取」 -->
-            <div class="steer">
+            {@const steerVirtual = !seg.read && !seg.cancelled && m.status === 'streaming'}
+            <div class="steer" class:virtual={steerVirtual}>
               {#if hasSessionEnvelope(seg.text)}
                 <!-- 别的会话的消息插进了这一轮（session-family 投递时对方正在干活） -->
                 {#each parseSessionText(seg.text).parts as part, pi (pi)}<SessionMsgCard {part} />{/each}
               {:else}
-                <div class="bubble steer-b sel-text">{seg.text}{#if seg.files && seg.files.length}<span class="steer-files">{seg.files.map((f) => '@' + f).join(' ')}</span>{/if}</div>
+                <!-- 插话带的图片：与用户气泡同款缩略图（点开进会话画廊）；其余附件仍以 @名字 跟在正文后。
+                     旧服务端只给 files（名字），没有 atts 时照旧全按名字显示 -->
+                {@const sImgs = (seg.atts || []).filter((x) => x.kind === 'image' && x.url)}
+                {@const sNames = seg.atts ? seg.atts.filter((x) => !(x.kind === 'image' && x.url)).map((x) => x.name) : (seg.files || [])}
+                {#if sImgs.length}
+                  <div class="u-atts steer-atts">
+                    {#each sImgs as a}
+                      <button class="u-att u-img" class:single={sImgs.length === 1} aria-label={t('预览图片')} use:dragOut={() => attDragSrc(a)} onclick={(e) => openUserImage(a, e.currentTarget)}>
+                        <img src={a.thumb || a.url} alt={a.name} loading="lazy" decoding="async" onerror={(e) => attImgFallback(e.currentTarget, a)} />
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+                {#if seg.text || sNames.length}
+                  <div class="bubble steer-b sel-text">{seg.text}{#if sNames.length}<span class="steer-files" class:solo={!seg.text}>{sNames.map((f) => '@' + f).join(' ')}</span>{/if}</div>
+                {/if}
               {/if}
               {#if seg.cancelled}<span class="steer-tag">{t('已撤回')}</span>
-              {:else if !seg.read && m.status === 'streaming'}<span class="steer-tag">{t('插话 · 等 Claude 做完这一步就读')}</span>{/if}
+              {:else if steerVirtual}
+                <!-- Claude 读到之前这条是「虚」的：可撤回到输入栏（↑ / 工作中 Esc 同效），
+                     也可「立即打断」——不等这一步做完，停掉当前这一步、把这条当下一轮发出（Shift+Esc 同效） -->
+                <span class="steer-tag">{t('插话 · 等 Claude 做完这一步就读')}{#if seg.retractable}<button class="steer-undo" disabled={!!seg.retracting} onclick={() => forceSteer(seg.uuid)} title={t('不等这一步做完：停下当前这一步，马上发出这条（Shift+Esc）')}>{seg.retracting === 'force' ? t('打断中…') : t('立即打断')}</button><button class="steer-undo" disabled={!!seg.retracting} onclick={() => retractSteer(seg.uuid)} title={t('撤回到输入栏（↑ 或 Esc）')}>{seg.retracting === 'retract' ? t('撤回中…') : t('撤回')}</button>{/if}</span>
+              {/if}
             </div>
           {:else if seg.kind === 'media'}
             <div class="media">
@@ -438,11 +547,12 @@
               {:else if seg.mediaKind === 'image'}
                 <!-- dataUrl 优先（Claude 发的截图内嵌 data: URI，零网络/零跨源，必显示）；否则走媒体库 URL，
                      加载失败自救（局域网→隧道、重试、换原图），见 ChatMediaImage -->
-                <ChatMediaImage id={seg.id} dataUrl={seg.dataUrl} prompt={seg.prompt} />
+                {#key seg.id}<ChatMediaImage id={seg.id} dataUrl={seg.dataUrl} prompt={seg.prompt} ext={seg.ext || ''} />{/key}
               {:else if seg.mediaKind === 'video'}
-                <video class="media-video" src={mediaUrl(seg.id) + '#t=0.1'} controls preload="metadata" playsinline onerror={mediaImgFallback}></video>
+                <!-- 段列表无 key（对账替换会复用组件），按 id 重建，别把上一条的海报 / 播放状态带给下一条 -->
+                {#key seg.id}<ChatMediaVideo {seg} />{/key}
               {:else}
-                <audio class="media-audio" src={mediaUrl(seg.id)} controls preload="metadata" onerror={mediaImgFallback}></audio>
+                {#key seg.id}<ChatMediaAudio {seg} />{/key}
               {/if}
             </div>
           {:else if seg.kind === 'plan'}
@@ -494,7 +604,7 @@
                 {:else if a.kind === 'folder'}
                   <a class="att-hit" href={a.downloadUrl} aria-label={a.name} onclick={(e) => interceptSave(e, { url: a.downloadUrl, name: a.name + '.zip' })}></a>
                 {:else}
-                  <button class="att-hit" aria-label={a.name} onclick={() => openAtt(a)}></button>
+                  <button class="att-hit" aria-label={a.name} onclick={(e) => openAtt(a, e.currentTarget)}></button>
                 {/if}
                 <div class="att-cell">
                   <div class="att-well">
@@ -524,8 +634,10 @@
           {/if}
         {/if}
 
-        {#if m.status !== 'streaming' && !unconfirmed}
-          <div class="actions" in:fade={{ duration: 220 }}>
+        <!-- 结局还没确认（unconfirmed）时这一排先占着位置、不显示也不可点：等确认了再冒出来的话，
+             正文会在打开会话后一两百毫秒突然长高一截，末尾的星芒被顶到输入区后面 -->
+        {#if m.status !== 'streaming'}
+          <div class="actions" class:hold={unconfirmed} inert={unconfirmed} in:fade={{ duration: 220 }}>
             {#if hasText(m)}
               <button class="act" aria-label={t('复制')} onclick={() => copyMsg(m)}>
                 {#if m.copied}
@@ -549,7 +661,7 @@
 
         {#if i === chat.messages.length - 1}
           <div class="turn-foot">
-            <span class="logo-fly" use:mountDrag={{ config: () => ({ kind: 'continue', sessionId: session.id, model: settings.model, effort: settings.effort }) }} in:fade|global={{ duration: 260 }}>{#if m.status === 'streaming' && prefs.claudeMark === 'sprite'}<ClaudeSpriteMark phase={spritePhase(m)} box={26} />{:else if m.status === 'streaming' && prefs.claudeMark !== 'classic'}{@const ma = markActivity(m)}<ClaudeWorkingMark activity={ma.activity} state={ma.state} size={24} box={26} />{:else}<ClaudeLogo anim={unconfirmed ? 'waiting' : starState(m)} size={26} interactive onpress={toggleTheme} />{/if}</span>
+            <span class="logo-fly" use:mountDrag={{ config: () => ({ kind: 'continue', sessionId: session.id, model: settings.model, effort: settings.effort }) }} in:fade|global={{ duration: 260 }}>{#if m.status === 'streaming' && prefs.claudeMark === 'sprite'}<button class="markbtn" type="button" aria-label={t('切换明暗主题')} onclick={(e) => switchPageTheme(e.currentTarget)}><ClaudeSpriteMark phase={spritePhase(m)} box={26} /></button>{:else if m.status === 'streaming' && prefs.claudeMark !== 'classic'}{@const ma = markActivity(m)}<button class="markbtn" type="button" aria-label={t('切换明暗主题')} onclick={(e) => switchPageTheme(e.currentTarget)}><ClaudeWorkingMark activity={ma.activity} state={ma.state} size={24} box={26} /></button>{:else}<ClaudeLogo anim={unconfirmed ? 'waiting' : starState(m)} size={26} interactive onpress={switchPageTheme} />{/if}</span>
             {#if unconfirmed}
               <!-- 缓冲态（unconfirmed）：最后一轮的结局还没经服务端确认（切会话 / 回前台后，摆的是缓存或
                    transcript）——不摆完成态（复制/重试、静态星标），免得「其实在跑却显示已结束」。
@@ -574,7 +686,6 @@
 </div>
 
 {#if pmenu}<PluginMenu anchor={pmenu.anchor} items={pmenu.items} onPick={pickMsgAction} onClose={() => (pmenu = null)} />{/if}
-{#if lb.open}<ImgLightbox items={lb.items} index={lb.index} onClose={closeLb} onIndex={(n) => (lb.index = n)} />{/if}
 
 <style>
   /* 顶部空出 悬浮按钮区（--sat + 10 顶距 + 44 按钮 + 8 间隙）——对话从按钮下方开始，
@@ -582,8 +693,10 @@
   .thread { padding: calc(var(--sat) + 62px) 16px 24px; display: flex; flex-direction: column; max-width: 760px; margin: 0 auto; width: 100%; }
   /* 「查看更早」：居中细胶囊，原生 IM 的历史折叠惯例 */
   .earlier { align-self: center; margin: 2px 0 10px; padding: 7px 16px; border-radius: 15px;
-    background: var(--hover); color: var(--muted); font-size: 13px; }
+    background: var(--hover); color: var(--muted); font-size: 13px;
+    transition: background-color .12s ease, color .12s ease; }
   .earlier:active { background: var(--hover-strong); color: var(--text); }
+  @media (hover: hover) { .earlier:hover { background: var(--hover-strong); color: var(--text); } }
   .turn-user { display: flex; justify-content: flex-end; margin: 14px 0; }
   /* —— 屏幕外的轮次跳过渲染 ——
      长会话（点过「查看更早」后可能几百条）里每一轮都带 markdown、代码高亮、工具卡，
@@ -610,36 +723,69 @@
   .u-img.single { width: auto; height: auto; }
   .u-img.single img { width: auto; height: auto; max-width: min(280px, 72vw); max-height: 320px; object-fit: contain; }
   .u-img:active { filter: brightness(.94); }
+  /* 视频瓦片：封面同图片；video 只当定格帧用（不吃点击、不出原生控件），中间一枚磨砂圆底播放标 */
+  .u-vid { position: relative; cursor: pointer; padding: 0; }
+  .u-vid video { display: block; width: 100%; height: 100%; object-fit: cover; pointer-events: none; background: #000; }
+  .u-img.single video { width: auto; height: auto; max-width: min(280px, 72vw); max-height: 320px; object-fit: contain; }
+  .u-play {
+    position: absolute; left: 50%; top: 50%; width: 40px; height: 40px; margin: -20px 0 0 -20px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center; pointer-events: none;
+    background: rgba(0, 0, 0, .42); -webkit-backdrop-filter: blur(8px) saturate(1.4); backdrop-filter: blur(8px) saturate(1.4);
+    box-shadow: inset 0 0 0 .5px rgba(255, 255, 255, .22), 0 2px 8px rgba(0, 0, 0, .18);
+    transition: transform .18s cubic-bezier(.3, .7, .4, 1), background-color .18s;
+  }
+  .u-play svg { width: 18px; height: 18px; fill: #fff; margin-left: 2px; }
+  .u-img:not(.single) .u-play { width: 32px; height: 32px; margin: -16px 0 0 -16px; }
+  .u-img:not(.single) .u-play svg { width: 15px; height: 15px; }
+  @media (hover: hover) { .u-vid:hover .u-play { transform: scale(1.08); background: rgba(0, 0, 0, .56); } }
+  .u-vid:active .u-play { transform: scale(.94); }
   /* 检查点回滚（用户气泡右下）：默认一枚半透明 ↺，点开变就地确认排 */
   .u-acts { display: flex; align-items: center; gap: 6px; justify-content: flex-end; flex-wrap: wrap; min-height: 26px; }
   .rw-ico { width: 28px; height: 28px; opacity: .4; }
   .rw-ico svg { width: 15px; height: 15px; }
   .rw-ico:not(:disabled):active, .rw-ico:not(:disabled):hover { opacity: 1; }
   .rw-ask { font-size: 12px; color: var(--muted); }
-  .rw-btn { padding: 4px 11px; border-radius: 8px; font-size: 12px; background: var(--hover); color: var(--text); }
+  .rw-btn { padding: 4px 11px; border-radius: 8px; font-size: 12px; background: var(--hover); color: var(--text);
+    transition: background-color .12s ease, filter .12s ease; }
   .rw-btn.primary { background: var(--coral); color: #fff; }
   .rw-btn:active { filter: brightness(.92); }
+  @media (hover: hover) {
+    .rw-btn:not(.primary):not(:disabled):hover { background: var(--hover-strong); }
+    .rw-btn.primary:not(:disabled):hover { filter: brightness(1.08); }
+  }
   .rw-note { font-size: 12px; color: var(--muted); }
   .rw-note.err { color: #e5484d; }
   .u-file { display: flex; align-items: center; gap: 9px; max-width: min(260px, 72vw); padding: 10px 13px; border-radius: 13px; background: var(--card); border: 1px solid var(--divider); }
   .u-file-ic { width: 22px; height: 22px; flex: none; color: var(--serif); }
   .u-file-ic svg { width: 100%; height: 100%; }
   .u-file-name { font-size: 13.5px; color: var(--text); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-  .u-chat { text-align: left; font: inherit; cursor: pointer; }
-  .u-chat:disabled { cursor: default; }
-  @media (hover: hover) { .u-chat:not(:disabled):hover { background: var(--hover); } }
+  .u-chat, .u-open { text-align: left; font: inherit; cursor: pointer; }
+  .u-chat:disabled, .u-open:disabled { cursor: default; }
+  @media (hover: hover) { .u-chat:not(:disabled):hover, .u-open:not(:disabled):hover { background: var(--hover); } }
+  .u-open:not(:disabled):active { background: var(--hover); }
   .u-chat-col { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
   .u-chat-sub { font-size: 11.5px; color: var(--muted); }
   .steer { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin: 10px 0 12px; }
   .steer-b { max-width: min(85%, 560px); }
   .steer-files { display: block; margin-top: 4px; font-size: 13px; color: var(--muted); }
-  .steer-tag { font-size: 12px; color: var(--muted); padding-right: 4px; }
+  .steer-files.solo { margin-top: 0; }
+  .steer-atts { max-width: min(85%, 560px); }
+  .steer-tag { font-size: 12px; color: var(--muted); padding-right: 4px; display: inline-flex; align-items: center; gap: 8px; }
+  /* 虚态：Claude 还没读到——底色退成透明、虚线描边、文字略淡；读到后过渡成实心气泡 */
+  .steer .steer-b { transition: background-color .25s, border-color .25s, color .25s; border: 1px solid transparent; }
+  .steer.virtual .steer-b { background: transparent; border: 1px dashed color-mix(in srgb, var(--muted) 55%, transparent); color: color-mix(in srgb, var(--text) 72%, transparent); }
+  .steer.virtual .steer-atts { opacity: .6; }
+  .steer-undo { font: inherit; font-size: 12px; color: var(--text); background: none; border: 0; padding: 2px 4px; margin: -2px -4px; border-radius: 6px; cursor: pointer; text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--muted) 60%, transparent); text-underline-offset: 3px; }
+  @media (hover: hover) { .steer-undo:hover { background: color-mix(in srgb, var(--muted) 14%, transparent); } }
+  .steer-undo:disabled { color: var(--muted); cursor: default; text-decoration: none; }
   .bubble { background: var(--userbubble); color: var(--text); border-radius: 14px; padding: 10px 15px; font-size: 15px; line-height: 1.5; max-width: 100%; word-break: break-word; white-space: pre-wrap; animation: popIn .28s cubic-bezier(.22,1,.36,1); }
   @keyframes popIn { from { opacity: 0; transform: translateY(6px) scale(.98); } to { opacity: 1; transform: none; } }
   .turn-assistant { margin: 6px 0 22px; }
 
   .think { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 14px; margin-bottom: 10px; }
-  .think .chev { font-size: 10px; transition: transform .15s; }
+  /* 展开箭头：全页同一枚（CaretRight 14px / 字重 570，同工具行），收起朝右、展开转 90° 朝下 */
+  .think .chev { flex: none; width: 14px; height: 14px; display: inline-flex; align-items: center; justify-content: center;
+    font-size: 14px; font-weight: 570; font-feature-settings: "liga" 0; transition: transform 200ms cubic-bezier(.165,.84,.44,1); }
   .think.open .chev { transform: rotate(90deg); }
   .think-body { margin: 0 0 14px 2px; padding: 8px 0 8px 14px; border-left: 2px solid var(--divider); color: var(--muted); font-size: 14px; line-height: 1.7; font-style: italic; white-space: pre-wrap; }
 
@@ -648,8 +794,6 @@
   .media { margin: 8px 0 12px; }
   .media-load { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; padding: 6px 0; }
   .media-err { color: var(--err, #d98a6a); font-size: 14px; padding: 6px 0; }
-  .media-video { max-width: 100%; border-radius: 12px; display: block; }
-  .media-audio { width: 100%; margin-top: 4px; }
 
   /* —— 助手产物附件卡：claude.ai 官网 100% 同款（2026-07-17 Edge 真站逐值提取）——
      卡：radius 8 / border .5px（基 15% 描边，hover 30%）/ hover 底=bg-000 50%，300ms 标准缓动。
@@ -675,7 +819,8 @@
     --ac-btn-text: #0b0b0b; --ac-btn-bg: rgba(255, 255, 255, .1); --ac-btn-bg-hover: rgba(11, 11, 11, .05); --ac-btn-ring: rgba(11, 11, 11, .1);
   }
   .att-hit { position: absolute; inset: 0; cursor: pointer; border-radius: inherit; display: block; }
-  .att-hit:focus-visible { outline: none; box-shadow: inset 0 0 0 2px #2563b8; }
+  /* 焦点环用全站那条（app.css :focus-visible），只把它收进卡内——卡是 overflow:hidden，外扩的环会被裁掉 */
+  .att-hit:focus-visible { outline-offset: -2px; }
   .att-cell { display: flex; flex: 1; gap: 8px; min-width: 0; }
   .att-well { width: 68px; position: relative; flex: none; pointer-events: none; }
   .att-page {
@@ -721,9 +866,12 @@
   }
 
   /* 消息操作排（复制/重试）——尺寸与交互态照搬设计稿 .act 规格 */
-  .actions { display: flex; gap: 2px; margin-top: 10px; margin-left: -8px; }
-  .act { width: 34px; height: 34px; border-radius: 9px; display: flex; align-items: center; justify-content: center; color: var(--muted); }
+  .actions { display: flex; gap: 2px; margin-top: 10px; margin-left: -8px; transition: opacity .22s ease; }
+  .actions.hold { opacity: 0; }
+  .act { width: 34px; height: 34px; border-radius: 9px; display: flex; align-items: center; justify-content: center; color: var(--muted);
+    transition: background-color .12s ease, color .12s ease; }
   .act:active { background: var(--hover); color: var(--text); }
+  @media (hover: hover) { .act:not(:disabled):hover { background: var(--hover); color: var(--text); } }
   .act:disabled { opacity: .4; }
   .act svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
@@ -739,27 +887,38 @@
   .answer :global(:not(pre) > code) { background: var(--hover); padding: 1px 5px; border-radius: 5px; }
   .answer :global(a) { color: var(--coral); }
   .answer :global(img) { max-width: 100%; border-radius: 10px; }
+  .answer :global(img:not(a img)) { cursor: zoom-in; }
+  /* 引用与分隔线：此前没有样式、被全局重置成零外边距——引用看着就是普通段落，分隔线贴着下一段。 */
+  .answer :global(blockquote) { margin: 0 0 12px; padding: 0 0 0 14px; border-left: 3px solid color-mix(in srgb, var(--text) 18%, transparent); color: var(--serif, var(--text)); }
+  .answer :global(hr) { border: 0; border-top: 1px solid var(--divider); margin: 20px 0; }
   /* 表格的横向溢出交给外层 .md-tablewrap 滚动壳（lib/md.js 套、app.css 定样式），
      这里只管观感。别在这里给 table 加 display:block —— 那样列宽会被 max-width 压回去，
      十几列的表会被挤成一列一个字。 */
-  .answer :global(table) { border-collapse: collapse; font-size: 14px; margin: 0; }
-  .answer :global(th), .answer :global(td) { border: 1px solid var(--divider); padding: 6px 10px; }
+  /* 分离边框 + 每格只画右 / 下边（首行补上边、首列补左边）：观感与 collapse 的 1px 网格一致，但每条格线
+     归属到一个单元格——吐字时还没轮到的单元格隐形，它的格线也跟着隐形、随第一个字淡入。collapse 模型的
+     格线由表格统一绘制，单元格透明了线还在，会先冒出一整行空格子。 */
+  .answer :global(table) { border-collapse: separate; border-spacing: 0; font-size: 14px; margin: 0; }
+  .answer :global(th), .answer :global(td) { border: 0 solid var(--divider); border-width: 0 1px 1px 0; padding: 6px 10px; }
+  .answer :global(tr > :first-child) { border-left-width: 1px; }
+  .answer :global(table > :first-child > tr:first-child > *) { border-top-width: 1px; }
 
-  /* 流式「吐字渐入」——复刻 claude.ai 官网：新到达文本 opacity 0→1、0.4s linear（见 lib/claudeFade.js）。
-     .c-in 由 action 动态生成（不在模板里），故用 :global；keyframes 加 -global- 前缀免被 Svelte 改名。
-     inline + 纯 opacity，不改文本流；负 animation-delay 让淡入跨全量重渲染连续、不回跳（对齐官网 linear）。 */
-  .answer :global(.c-in) { animation: cIn .4s linear both; }
-  @keyframes -global-cIn { from { opacity: 0; } to { opacity: 1; } }
-  /* 无障碍：跟随系统「减弱动态效果」，直接实体显示（对齐官网 data-reduce-motion 降级）。 */
-  @media (prefers-reduced-motion: reduce) { .answer :global(.c-in) { animation: none; } }
+  /* 流式吐字（lib/claudeFade.js）：先排版后显形。还没轮到的字与盒子（单元格 / 列表项 / 代码卡…）挂 .c-wait
+     隐形占位；淡入中的字由引擎逐帧直接写 inline opacity（0→1、0.4s 线性，对齐官网时长），这里不需要动画。
+     「减弱动态效果」在引擎里判，直接实体显示。 */
+  .answer :global(.c-wait) { opacity: 0; }
 
   .err-box { background: #2a1c14; border: 1px solid #5c3522; color: var(--err, #d98a6a); border-radius: 12px; padding: 10px 14px; font-size: 14px; }
+  /* 亮色：深棕底压在白纸面上很突兀，换同色相的浅底深字 */
+  :global(html[data-theme="light"]) .err-box { background: #fdf3ee; border-color: #f0cdbd; color: #a8432a; }
 
   .qcard { margin-top: 16px; border-radius: 16px; background: var(--q-card); box-shadow: var(--q-shadow); overflow: hidden; animation: popIn .3s cubic-bezier(.22,1,.36,1); }
   .qhead { padding: 14px 15px 10px; }
   .qtext { font-size: 15px; line-height: 1.5; color: var(--text); }
-  .qopt { width: 100%; display: flex; align-items: center; gap: 13px; min-height: 50px; padding: 0 15px; border-top: 1px solid var(--divider); text-align: left; }
+  .qopt { width: 100%; display: flex; align-items: center; gap: 13px; min-height: 50px; padding: 0 15px; border-top: 1px solid var(--divider); text-align: left;
+    transition: background-color .12s ease; }
   .qopt:active { background: var(--hover); }
+  /* 已选行自有底色、已回答的只读（disabled），悬停都不盖它们 */
+  @media (hover: hover) { .qopt:not(.sel):not(:disabled):hover { background: var(--hover); } }
   .qopt.sel { background: var(--q-rowsel); }
   .qnum { color: var(--muted); font-size: 15px; width: 14px; flex: none; }
   .qlabel { flex: 1; font-size: 15px; color: var(--serif); padding: 13px 0; }
@@ -772,9 +931,16 @@
   .qdiv { height: 6px; background: var(--divider); opacity: .4; }
   .qactions { display: flex; gap: 10px; justify-content: flex-end; padding: 12px 15px; border-top: 1px solid var(--divider); }
   .qerror { padding: 10px 15px; border-top: 1px solid var(--divider); color: var(--err, #d98a6a); background: rgba(217,138,106,.08); font-size: 13px; line-height: 1.35; }
-  .qskip { font-size: 14px; color: var(--text); border: 1px solid var(--q-skipborder); border-radius: 9px; padding: 8px 16px; }
-  .qsubmit { font-size: 14px; color: var(--bg); background: var(--text); border-radius: 9px; padding: 8px 16px; }
+  .qskip { font-size: 14px; color: var(--text); border: 1px solid var(--q-skipborder); border-radius: 9px; padding: 8px 16px;
+    transition: background-color .12s ease; }
+  .qsubmit { font-size: 14px; color: var(--bg); background: var(--text); border-radius: 9px; padding: 8px 16px;
+    transition: opacity .12s ease; }
   .qsubmit:disabled { opacity: .4; }
+  /* 提交钮是实心反色底，叠 --hover 看不出来，悬停改用略降不透明度 */
+  @media (hover: hover) {
+    .qskip:hover { background: var(--hover); }
+    .qsubmit:not(:disabled):hover { opacity: .86; }
+  }
   /* 已回答 ask 块：只读——未选项淡出、所选保留高亮；自定义答案与「已跳过」提示 */
   .ask-seg.answered .qopt { cursor: default; }
   .ask-seg.answered .qopt:disabled { opacity: 1; }
@@ -785,7 +951,10 @@
 
   .turn-foot { display: flex; align-items: center; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
   .logo-fly { display: inline-flex; flex: none; }
-  .meta { color: var(--muted); font-size: 13px; }
+  /* 运行中的标记也能点着切明暗（以前只有静止的星标接了点击，跑着的时候点不动） */
+  .markbtn { all: unset; display: inline-flex; cursor: pointer; border-radius: 6px; -webkit-tap-highlight-color: transparent; }
+  .markbtn:focus-visible { outline: 2px solid var(--coral); outline-offset: 2px; }
+  .meta { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }   /* 计时 / tokens 每秒在变：等宽数字免得整行抖 */
   .meta.syncing { opacity: 0; animation: syncfade .25s ease-out .5s forwards; }
   @keyframes syncfade { to { opacity: 1; } }
   /* 状态文字的呼吸（官方 epitaxy-thinking-shimmer 原值：opacity 1→.75，2s ease-in-out，先静 3s 再起） */

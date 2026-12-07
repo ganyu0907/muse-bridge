@@ -10,49 +10,70 @@
 html[data-desktop="1"] button,
 html[data-desktop="1"] [role="button"] { cursor: pointer; }
 html[data-desktop="1"] .settings { backdrop-filter: blur(18px) saturate(1.08); }
-/* 服务端控制台 / 扩展中心盖在设置页之上，只画了 38% 的黑罩——手机端下面垫的是
-   毛玻璃 .settings 面板所以读得清；桌面端下面是不透明的逻辑板 .sd，底下的文字
-   会原样透上来跟控制台内容叠在一起（实测整页不可读）。桌面形态自带磨砂罩。 */
-html[data-desktop="1"] .sadm,
-html[data-desktop="1"] .extp {
-  background: rgba(9, 11, 16, .74);
-  -webkit-backdrop-filter: blur(26px) saturate(1.12);
-  backdrop-filter: blur(26px) saturate(1.12);
-}
+/* 服务端控制台（.sadm）不要在这里补底色：v2「墨与象牙」起它自己是不透明整页（var(--sa-bg)，跟明暗）。
+   以前这里给桌面形态压过一层 rgba(9,11,16,.74) 磨砂罩（v3 玻璃版遗留），优先级高过组件样式，
+   亮色主题下变成「亮卡片 + 暗灰底 + 深色字」整页看不清（2026-11-08 维护者报）。 */
 html[data-desktop="1"] .page,
 html[data-desktop="1"] .claude-page,
 html[data-desktop="1"] .vertex-page { contain: layout style paint; }
 html[data-desktop="1"] * { -webkit-tap-highlight-color: transparent; }
-/* —— 全站滚动条 = Edge（Win11 Fluent 浮层滚动条）同款 ——
-   实测 Edge：平时完全隐身；滚动时、或鼠标移到滚条那一条上时，才浮出一根 4px 圆头细线贴右沿（离边 3px），
-   鼠标停在拇指上加粗到 ~8px；停下约 1 秒再隐身。无轨道底色、无箭头。
-   「何时显形」由 lib/scrollbars.js 给滚动容器挂/摘 data-sb 属性驱动（伪元素没法自己知道在滚动）。
-   webkit 伪元素做不出浮层（槽总要占宽），故槽 12px 全透明、靠透明边框把拇指收细，悬停时边框收窄=加粗。
-   颜色取 currentColor 混透明：拇指永远是所在区域文字色的半透明——暗底上浅灰、亮底上深灰，
-   不依赖 color-scheme 声明对不对（以前原生滚条在「暗底+color-scheme:light」的区域里画成一根白条）。
+/* —— 全站滚动条（2026-11-26 重做：窄槽、贴边、小圆角，不为避让整体挪位）——
+   平时隐身；滚动时、或鼠标移到滚条那一条上时浮出，停下约 1 秒再隐身（lib/scrollbars.js 给滚动容器挂/摘 data-sb）。
+   槽 8px 全透明；拇指平时 4px、离外沿 2px，鼠标停在拇指上加粗到 6px、离外沿 1px；端头 1.5px 小圆角，不做满圆半圆头。
+   伪元素做不出浮层，拇指宽度靠左右透明边框收；拇指画在内边距盒里，内侧圆角 = 外圆角 - 边框宽，
+   所以 border-radius 写成「水平 / 竖直」两段：水平那段 = 边框宽 + 1.5，扣掉边框后内侧正好 1.5px。
+   颜色取 currentColor 混透明：拇指永远是所在区域文字色的半透明——暗底上浅灰、亮底上深灰，不依赖 color-scheme。
    只用 webkit 私有伪元素——别设标准 scrollbar-width/scrollbar-color，Chromium 里标准属性一出现伪元素即整体失效。
-   各组件不要再自定义滚条，统一走这里（Settings 等明确隐藏滚条的除外）。 */
+   各组件不要再自定义滚条，统一走这里（Settings 等明确隐藏滚条的除外）。
+   和拉宽把手抢地方时不挪滚动条：把手照常骑在接缝上，只在鼠标正落在拇指本体上时让开（scrollbars.js「拇指优先」）。
+   桌面壳 WCO 窗口：Electron 在窗口内沿留了 5px 拉伸热区（系统层命中、先于页面，页面改不了），只有【贴着窗口右沿】
+   的滚动容器受影响——scrollbars.js 浮出时量一次、给它挂 data-sb-edge（最大化时没有热区，不挂），拇指改画在槽的
+   左 3px、正好落在热区外；槽宽不变、不重排。卡片里、侧栏里的滚动条不受影响。 */
 @media (pointer: fine) {
-  ::-webkit-scrollbar { width: 12px; height: 12px; background: transparent; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; background: transparent; }
   ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
   ::-webkit-scrollbar-button { display: none; }
   ::-webkit-scrollbar-thumb {
     background-color: transparent; background-clip: padding-box;
-    border: solid transparent; border-width: 0 3px 0 5px; border-radius: 999px; min-height: 40px;
+    border: solid transparent; border-width: 0 2px; border-radius: 3.5px / 1.5px; min-height: 32px;
   }
-  ::-webkit-scrollbar-thumb:horizontal { border-width: 5px 0 3px 0; min-width: 40px; }
-  [data-sb]::-webkit-scrollbar-thumb { background-color: color-mix(in srgb, currentColor 48%, transparent); }
-  ::-webkit-scrollbar-thumb:hover { border-width: 0 2px; background-color: color-mix(in srgb, currentColor 62%, transparent); }
-  ::-webkit-scrollbar-thumb:horizontal:hover { border-width: 2px 0; }
-  ::-webkit-scrollbar-thumb:active { background-color: color-mix(in srgb, currentColor 72%, transparent); }
-  /* WCO frameless 桌面壳：Electron 在窗口内沿留了 5px 的拉伸热区（FramelessView kResizeInsideBoundsSize），
-     命中测试在系统层先于页面——贴窗口右沿的滚条一按就变成拖窗口宽度。槽加宽到 14px、拇指右侧垫 6px，
-     看得见的拇指整体落到热区之外。 */
-  html[data-wco="1"] ::-webkit-scrollbar { width: 14px; }
-  html[data-wco="1"] ::-webkit-scrollbar-thumb { border-width: 0 6px 0 4px; }
-  html[data-wco="1"] ::-webkit-scrollbar-thumb:hover { border-width: 0 6px 0 0; }
-  html[data-wco="1"] ::-webkit-scrollbar-thumb:horizontal { border-width: 5px 0 3px 0; }
-  html[data-wco="1"] ::-webkit-scrollbar-thumb:horizontal:hover { border-width: 2px 0; }
+  ::-webkit-scrollbar-thumb:horizontal { border-width: 2px 0; border-radius: 1.5px / 3.5px; min-width: 32px; }
+  [data-sb]::-webkit-scrollbar-thumb { background-color: color-mix(in srgb, currentColor 42%, transparent); }
+  ::-webkit-scrollbar-thumb:hover { border-width: 0 1px; border-radius: 2.5px / 1.5px; background-color: color-mix(in srgb, currentColor 58%, transparent); }
+  ::-webkit-scrollbar-thumb:horizontal:hover { border-width: 1px 0; border-radius: 1.5px / 2.5px; }
+  ::-webkit-scrollbar-thumb:active { background-color: color-mix(in srgb, currentColor 70%, transparent); }
+  [data-sb-edge]::-webkit-scrollbar-thumb:vertical { border-width: 0 5px 0 0; border-radius: 1.5px 6.5px 6.5px 1.5px / 1.5px; }
+  [data-sb-edge]::-webkit-scrollbar-thumb:vertical:hover { border-width: 0 4px 0 0; border-radius: 1.5px 5.5px 5.5px 1.5px / 1.5px; }
+  /* 拇指优先：鼠标落在拇指上时，盖在它上面的拉宽把手临时不吃指针（scrollbars.js 挂/摘） */
+  [data-sb-yield] { pointer-events: none !important; }
+}
+/* —— Claude 分页滚动条 = 官方桌面 app 的观感，但自绘、不要两端的小三角 ——
+   官方是 `*{scrollbar-width:thin}` + `scrollbar-color: hsla(var(--border-300) / 35%) transparent` 交给 Chromium 原生画
+   （--border-300 暗色 = gray-100（52.5 11.76% 86.67%）、亮色 = gray-810（60 1.69% 11.57%））：槽 10px 常显、
+   拇指 6px 圆头、悬停只变亮不加粗——可 Windows 上原生细条两端各带一枚小三角箭头。这里用 webkit 伪元素照样画一遍，
+   去掉箭头：槽 10px 透明，拇指靠左右 2px 透明边框收成 6px（离右沿 2px），内侧满圆头 = 外圆角 5px 扣掉 2px 边框。
+   · 本分页不能再出现标准 scrollbar-width / scrollbar-color：任一出现，该元素的 webkit 伪元素整体失效、退回原生带箭头的条。
+     组件里自己写 scrollbar-width:none 的照样隐藏（标准属性优先于伪元素）；写 thin 的会退回原生条（带箭头）。
+   · 槽宽用 :where 压到和全站段同级（靠后者胜），组件里 .xx::-webkit-scrollbar{display:none / width:0} 的隐藏写法照样压过它。
+   · 拇指要常显、不跟 data-sb 浮隐、也不吃全站的悬停加粗与 data-sb-edge 内缩：逐条写到不低于全站对应规则的优先级
+     （vertical/horizontal 各带上 :hover 那一份），放在全站段之后。
+   拉宽把手照官方骑在接缝上（侧栏把手见 ClaudePage .sb-handle、工作台把手见 Workbench .wb-grip），
+   和滚动条重叠的那一段靠 scrollbars.js「拇指优先」只在拇指本体上让开；滚动区不为避让内缩。 */
+@media (pointer: fine) {
+  .claude-slide { --claude-sb-thumb: hsl(52.5 11.7647% 86.6667% / .35); --claude-sb-thumb-hover: hsl(52.5 11.7647% 86.6667% / .55); }
+  html[data-theme="light"] .claude-slide { --claude-sb-thumb: hsl(60 1.6949% 11.5686% / .35); --claude-sb-thumb-hover: hsl(60 1.6949% 11.5686% / .55); }
+  :where(.claude-slide) ::-webkit-scrollbar { width: 10px; height: 10px; background: transparent; }
+  :where(.claude-slide) ::-webkit-scrollbar-button { display: none; }
+  .claude-slide ::-webkit-scrollbar-thumb {
+    background-color: var(--claude-sb-thumb); background-clip: padding-box; border-style: solid; border-color: transparent;
+  }
+  .claude-slide ::-webkit-scrollbar-thumb:vertical, .claude-slide ::-webkit-scrollbar-thumb:vertical:hover {
+    border-width: 0 2px; border-radius: 5px / 3px; min-height: 32px;
+  }
+  .claude-slide ::-webkit-scrollbar-thumb:horizontal, .claude-slide ::-webkit-scrollbar-thumb:horizontal:hover {
+    border-width: 2px 0; border-radius: 3px / 5px; min-width: 32px;
+  }
+  .claude-slide ::-webkit-scrollbar-thumb:hover, .claude-slide ::-webkit-scrollbar-thumb:active { background-color: var(--claude-sb-thumb-hover); }
 }
 
 /* —— WCO frameless（桌面壳 BRIDGE_WCO，批4.5 全站走查）——
@@ -73,7 +94,7 @@ html[data-wco="1"] [contenteditable="true"] { -webkit-app-region: no-drag; }
    收成标题栏带里的一颗紧凑胶囊（高 32，与窗控按钮同一条中线）：原先 44px 高、top:2 会伸出 40px
    的窗控带，工作台展开后它压进面板第一行。现在工作台把自己那段第一行让出来当标题栏带
    （ClaudeDock.svelte），胶囊正好坐在带里、窗控左边。top 组件里是内联样式，须 !important 压过。
-   左上汉堡（medium 档才出）同步收成 32px，两端同一条基线。 */
+   左上汉堡（只剩手机档，窄窗时出）同步收成 32px，两端同一条基线。 */
 html[data-wco="1"] .claude-slide .fab.pill {
   position: fixed;
   right: calc(4px + var(--wco-right, 0px));
@@ -103,6 +124,10 @@ html[data-wco="1"] .claude-slide .fab.round {
   top: calc((var(--wco-h, 40px) - 32px) / 2) !important;
   width: 32px; height: 32px; font-size: 18px;
 }
+/* Media Studio：哪一栏真的贴着窗口右缘，就由那一栏让出系统窗控。
+   参数坞收起后右缘回到中栏，不能只给参数坞栏头补右内边距。 */
+html[data-wco="1"] .studio-root:not(.dock-on) .sd-cbar { padding-right: calc(8px + var(--wco-right, 0px)); }
+html[data-wco="1"] .studio-root.dock-on .sd-dock-hd { padding-right: calc(8px + var(--wco-right, 0px)); }
 /* Vertex：手机态顶栏 flex（右组 margin-left:auto）/ 桌面态右上功能钮 */
 html[data-wco="1"] .v-header { padding-right: calc(8px + var(--wco-right, 0px)); }
 html[data-wco="1"] .v-dt-top { padding-right: calc(16px + var(--wco-right, 0px)); }
@@ -115,20 +140,12 @@ html[data-wco="1"] .v-dt-top { padding-right: calc(16px + var(--wco-right, 0px))
    由 App.svelte 的 --hx-hdr-r / --hx-pane-r 两个变量消费本文件下发的 --wco-right。
    顺带解掉 .top / .dock 与 ServerAdmin、桌面主页启动器的撞名风险。 */
 /* 服务端控制台 / 扩展中心（右上刷新/关闭钮距右缘仅 ~20px） */
-html[data-wco="1"] .sadm .main > .top,
-html[data-wco="1"] .extp .main > .top { padding-right: calc(4px + var(--wco-right, 0px)); }
+html[data-wco="1"] .sadm .main > .top { padding-right: calc(4px + var(--wco-right, 0px)); }
 /* 窄窗（≤880px 时 rail 横滑置顶）整体让出标题栏带 */
 @media (max-width: 880px) {
-  html[data-wco="1"] .sadm .frame,
-  html[data-wco="1"] .extp .frame { padding-top: calc(14px + var(--wco-h, 40px)); }
+  html[data-wco="1"] .sadm .frame { padding-top: calc(14px + var(--wco-h, 40px)); }
 }
-/* 沉浸查看器顶条 + 右上菜单 + 各文档查看器头部 */
-html[data-wco="1"] .mv-root .mv-top { padding-right: calc(10px + var(--wco-right, 0px)); }
-html[data-wco="1"] .mv-root .mv-menu { right: calc(10px + var(--wco-right, 0px)); }
-html[data-wco="1"] .doc-head,
-html[data-wco="1"] .pdf-head,
-html[data-wco="1"] .of-head,
-html[data-wco="1"] .hv-bar { padding-right: calc(10px + var(--wco-right, 0px)); }
+/* 沉浸查看器的窗控避让在 components/preview/kit/viewer.css（.vw-bar），旧查看器的 .mv-top / .doc-head 等类已不存在 */
 /* ChatGPT 分页是同源 iframe：主框架的拖拽区吞不掉也罩不住子文档（app-region 只收集主框架），
    整体下推一个标题栏带最稳——顶带留给拖拽，clone 顶栏与窗控互不打扰 */
 /* 顶带底色不在这里硬写：写死 #212121 既跟 clone 的暗色面 #171717 差一截（顶部一条
@@ -138,14 +155,9 @@ html[data-wco="1"] .chatgpt-page .chat-frame {
   height: calc(100% - var(--wco-h, 40px));
 }
 
-/* 公开版自带的开源字体（assets/font，许可文本同目录；生成方式见 web/scripts/public-assets）：
-   Bridge Sans = Inter（OFL）、Bridge Serif = Lora 插值成可变字重后改名（OFL）、Bridge Icons = Lucide 图标（ISC）
-   放在界面原来用的私有区码位上（.ic / --icons 按码位取字形的写法不用改）。
-   品牌字体一律经下面 :root 的 --font-brand-sans / --font-brand-serif / --icons 引用，别在组件里写死家族名：
-   维护者的私有 overlay（src/runtime/overlay-web.mjs）只改这三个变量就能换回原版字体。 */
-@font-face{font-family:"Bridge Sans";src:url('./assets/font/bridge-sans-var.woff2') format("woff2");font-weight:100 900;font-style:normal;font-display:swap}
-@font-face{font-family:"Bridge Serif";src:url('./assets/font/bridge-serif-var.woff2') format("woff2");font-weight:400 700;font-style:normal;font-display:swap}
-@font-face{font-family:"Bridge Icons";src:url('./assets/font/bridge-icons.woff2') format("woff2");font-weight:100 900;font-display:block}
+/* 品牌字体是原版字体（Anthropic Sans / Serif、Anthropicons），@font-face 在 visuals/fonts.css
+   （三个入口直接 import，vite 收进产物）。组件里一律经下面 :root 的 --font-brand-sans / --font-brand-serif / --icons 引用，
+   别写死家族名。 */
 
 :root{
   /* 系统栏安全边距：浏览器/iOS 走 env()；apk 由原生 edge-to-edge 注入真值
@@ -158,11 +170,11 @@ html[data-wco="1"] .chatgpt-page .chat-frame {
   --card-shadow:0 2px 16px rgba(0,0,0,.2),0 0 0 .5px rgba(226,225,218,.28);
   --q-card:rgba(40,40,38,.97); --q-rowsel:rgba(255,255,255,.06); --q-skipborder:rgba(255,255,255,.22);
   --q-shadow:0 2px 16px rgba(0,0,0,.3),0 0 0 .5px rgba(226,225,218,.2);
-  --font-brand-sans:"Bridge Sans";
-  --font-brand-serif:"Bridge Serif";
+  --font-brand-sans:"Anthropic Sans";
+  --font-brand-serif:"Anthropic Serif";
   --sans:var(--font-brand-sans),system-ui,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
   --serif-stack:var(--font-brand-serif),Georgia,"Times New Roman",Times,serif;
-  --icons:"Bridge Icons";
+  --icons:"Anthropicons-Variable";
   --ok:#5aa468; --warn:#d9a441; --crit:#d96a5a;
   --taskchip:#2f6fd6; --taskchip-fg:#ffffff;   /* 后台任务芯片（官方 /code 页「N running task」同款蓝） */
   --radius:16px;
@@ -207,6 +219,13 @@ html[data-wco="1"] .chatgpt-page .chat-frame {
    visibility:hidden 让分页根盒自己的底色也不画；交互与聚焦由包裹层的 inert 挡住。 */
 .keep { display: contents; }
 .keep.dormant > * { visibility: hidden !important; content-visibility: hidden; }
+/* 休眠分页里的 CSS 动画一并暂停（2026-11-27）：visibility / content-visibility 都不会停 CSS 动画，
+   Antigravity 页的协作转圈、语音提示、彩色光标流光在后台照样一直跑。回到前台从暂停处接着播。
+   只管 CSS 动画；分页转场是 WAAPI，不受影响。
+   12-05 起按属性命中：lib/dormancy.js 在分页睡下之前给此刻在跑的那几个动画的宿主挂 data-dormant-pause。
+   原来的通配写法（.keep.dormant * 连 ::before / ::after）让醒来那一刻整页每个元素都重算样式，真机 50–175ms 压在转场里，
+   而睡下那一刻子树已被 content-visibility 锁住，规则其实落不下去。 */
+[data-dormant-pause], [data-dormant-pause]::before, [data-dormant-pause]::after { animation-play-state: paused !important; }
 
 /* —— 页面级转场（lib/pageMorph.js，View Transitions）的伪元素静态样式 ——
    几何与时间全在 JS 里用 WAAPI 驱动；这里只关掉 UA 默认的交叉淡化，定好裁切、铺放与原点。
@@ -248,6 +267,37 @@ html[data-vt="theme"]::view-transition-new(root) {
   -webkit-mask-image: radial-gradient(circle at var(--vt-ox) var(--vt-oy), #000 calc(var(--vt-r) - var(--vt-f, 200px)), transparent var(--vt-r));
   mask-image: radial-gradient(circle at var(--vt-ox) var(--vt-oy), #000 calc(var(--vt-r) - var(--vt-f, 200px)), transparent var(--vt-r));
 }
+/* Antigravity（Material 3）主题换场：S 形柔光羽化波前消除硬折边；标志层 110ms 干净切换，活态 SVG 动效零重影 */
+html[data-vt="theme"][data-vt-google]::view-transition-new(root) {
+  -webkit-mask-image: radial-gradient(
+    circle at var(--vt-ox) var(--vt-oy),
+    #000 calc(var(--vt-r) - var(--vt-f, 96px)),
+    rgb(0 0 0 / 0.74) calc(var(--vt-r) - var(--vt-f, 96px) * 0.66),
+    rgb(0 0 0 / 0.24) calc(var(--vt-r) - var(--vt-f, 96px) * 0.32),
+    transparent var(--vt-r)
+  );
+  mask-image: radial-gradient(
+    circle at var(--vt-ox) var(--vt-oy),
+    #000 calc(var(--vt-r) - var(--vt-f, 96px)),
+    rgb(0 0 0 / 0.74) calc(var(--vt-r) - var(--vt-f, 96px) * 0.66),
+    rgb(0 0 0 / 0.24) calc(var(--vt-r) - var(--vt-f, 96px) * 0.32),
+    transparent var(--vt-r)
+  );
+}
+/* 分页明暗换场（morphPageTheme）：页面里的 CSS 过渡全关——新画面直接是终态，颜色变化只交给圆波；
+   被点的标志单独成层，盖在两层画面之上（它就是波心） */
+html[data-vt-page] *, html[data-vt-page] *::before, html[data-vt-page] *::after { transition: none !important; }
+html[data-vt]::view-transition-group(bridge-theme-mark) { z-index: 3; }
+html[data-vt="theme"][data-vt-google]::view-transition-group(bridge-theme-mark) { animation: none; }
+html[data-vt="theme"][data-vt-google]::view-transition-old(bridge-theme-mark) {
+  animation: none;
+  opacity: 0;
+}
+html[data-vt="theme"][data-vt-google]::view-transition-new(bridge-theme-mark) {
+  animation: none;
+  opacity: 1;
+  mix-blend-mode: normal;
+}
 /* 开机揭幕：标题是共享元素（居中 → 左上），几何由 UA 两端插值，节奏换成同一条弹簧 */
 html[data-vt]::view-transition-group(bridge-brand) {
   animation-duration: var(--vt-dur, 600ms); animation-timing-function: var(--vt-ease, ease); z-index: 4;
@@ -274,9 +324,33 @@ html[data-theme="light"]{
   --st-menu-shadow:0 0 0 1px rgba(11,11,11,.1),0 8px 24px rgba(0,0,0,.12),0 2px 6px rgba(0,0,0,.08);
 }
 
+/* Claude 分页的底色层次（官方桌面端 5.11492 新配色 fizzy-lake 取样）：中性灰、不带暖调；
+   正文页 = surface-1，侧栏 = fizzy-lake sidebar，输入卡 = surface-3。暗色正文比侧栏深一档，
+   亮色正文纯白、侧栏 #fafafa。挂在 .claude-slide / .solo-root 上，侧栏里把 --bg 换成 --side-bg。 */
+.cc-tone{
+  --bg:#191919; --side-bg:#1f1f1f; --card:#1f1f1f;
+  --text:#ededed; --serif:#c2c2c2; --muted:#959595;
+  --avatar-bg:#4a4a4a; --hover:rgba(255,255,255,.075);
+  /* 浮层底必须实心：带透明度又没有背景模糊，菜单背后的字会透上来和菜单字叠在一起 */
+  --q-card:#2c2c2c;
+  /* 插件工作区外观（components/claude/workspace）：共用项目块的底与描边、连接器方块、深色说明 */
+  --cc-box:rgba(255,255,255,.028); --cc-box-bd:rgba(255,255,255,.075); --cc-tile:#2b2b2b; --cc-ring:rgba(255,255,255,.1); --cc-tip:#3a3a3a;
+}
+html[data-theme="light"] .cc-tone{
+  --bg:#ffffff; --side-bg:#fafafa; --card:#ffffff;
+  --text:#1a1a1a; --serif:#383838; --muted:#797979;
+  --userbubble:#efefef; --avatar-bg:#d9d9d9; --q-rowsel:#f4f4f4;
+  /* 暗色 .cc-tone 改过的变量亮色都要改回：--q-card 不改浮层变黑；--hover 不改就是白色 7.5%，
+     贴在白侧栏上看不见——侧栏行悬停 / 聚焦的底色全没了，刚点的那行没反应，上一行反倒闪一下（11-19） */
+  --q-card:#ffffff; --hover:rgba(0,0,0,.05);
+  --cc-box:#fff; --cc-box-bd:rgba(11,11,11,.09); --cc-tile:#fff; --cc-ring:rgba(11,11,11,.1); --cc-tip:#1f1f1f;
+}
+
 /* Anthropicons 动态图标（claude.ai 同款）：字体自带 ANIM/ANM2 变体轴（0–100 字形形变，
    如项目盒盖展开）。注册成可过渡的数值属性后，悬停改 --ca-anim 即得官网那套弹性微动效。 */
 @property --ca-anim { syntax: "<number>"; inherits: true; initial-value: 0; }
+/* Claude 侧栏入口图标（components/claude/SideNavIcon.svelte）的动作进度：0 静止 → 1 悬停态 */
+@property --cni-p { syntax: "<number>"; inherits: true; initial-value: 0; }
 
 /* markdown 宽表格的滚动壳（由 lib/md.js 在渲染时套上，所有 md 渲染面共用：
    Claude / Vertex / Codex / 扩展中心）。表格按内容排自然列宽，超出的部分在壳里
@@ -327,6 +401,8 @@ img,svg{-webkit-user-drag:none;user-drag:none}
 }
 #app{height:100%;display:flex;flex-direction:column}
 button{font-family:inherit;color:inherit;background:none;border:none;cursor:pointer;touch-action:manipulation}
+/* 禁用的按钮点了没反应，不该再给手型 */
+button:disabled{cursor:default}
 .ic{font-family:var(--icons);font-style:normal;line-height:1;display:inline-block}
 /* 可选中的正文区（组件里用 class 挂上）：Claude 回答/用户气泡/思考体/工具参数等 */
 .sel-text,.sel-text *{-webkit-user-select:text;user-select:text}
@@ -364,6 +440,39 @@ button{font-family:inherit;color:inherit;background:none;border:none;cursor:poin
 /* 弹出菜单/气泡：从触发点长出来，故带 transform-origin，且更快 */
 .ov-pop{animation:ov-pop-in var(--mo-quick) var(--ea-decel) both}
 @keyframes ov-pop-in{from{opacity:0;transform:scale(.94)}}
+
+/* —— 菜单：一套尺寸、一套节拍（面板进退场、键盘、焦点在 lib/menuMotion.js）——
+   此前圆角 10/12/14/16、行高 28–40、进场节拍六种各写各的。Claude 页自己的菜单是实底卡片，不上玻璃。
+   时长与 menuMotion.js 的 MENU_T 同值；曲线没有对应的 --ea-* 令牌，在这里定义一次。 */
+:root{
+  --mm-radius:12px; --mm-pad:5px;
+  --mm-row-h:32px; --mm-row-r:8px; --mm-row-px:10px; --mm-gap:10px; --mm-fs:14px;
+  --mm-head-fs:12px; --mm-sep-my:4px; --mm-sep-mx:6px;
+  --mm-item-fade:140ms; --mm-item-rise:200ms; --mm-item-lead:24ms; --mm-item-step:16ms;
+  --mm-check:170ms;
+  --ea-mm-out:cubic-bezier(.165,.84,.44,1);   /* 进场：前段快、落得干净 */
+  --ea-mm-in:cubic-bezier(.4,0,1,1);          /* 退场：加速走 */
+}
+/* 触屏没有悬停、指头比光标粗：行高放到 40 */
+@media (pointer: coarse){ :root{ --mm-row-h:40px; } }
+/* 条目逐条跟上：面板挂 .mm-stagger，直接子元素按序号错开 16ms 进场。只填 backwards——播完不留
+   填充，行自己的 :active 缩放、禁用半透明照常生效。退场不逐条退（整块随面板走）。 */
+.mm-stagger>*{
+  animation:mm-item-fade var(--mm-item-fade) linear backwards,mm-item-rise var(--mm-item-rise) var(--ea-mm-out) backwards;
+  animation-delay:calc(var(--mm-item-lead) + var(--mm-i,0) * var(--mm-item-step));
+}
+.mm-stagger>:nth-child(2){--mm-i:1}.mm-stagger>:nth-child(3){--mm-i:2}.mm-stagger>:nth-child(4){--mm-i:3}
+.mm-stagger>:nth-child(5){--mm-i:4}.mm-stagger>:nth-child(6){--mm-i:5}.mm-stagger>:nth-child(7){--mm-i:6}
+.mm-stagger>:nth-child(8){--mm-i:7}.mm-stagger>:nth-child(9){--mm-i:8}.mm-stagger>:nth-child(10){--mm-i:9}
+.mm-stagger>:nth-child(n+11){--mm-i:10}
+@keyframes mm-item-fade{from{opacity:0}}
+@keyframes mm-item-rise{from{transform:translateY(4px)}}
+/* 全局那条只把动画时长压成 .001ms，延迟还在——行会先空着再一下子出来，这里整个关掉 */
+@media (prefers-reduced-motion: reduce){ .mm-stagger>*{animation:none} }
+/* 菜单面板自己拿焦点（方向键接得到）时不画全站那圈描边：它不是一个能「按」的东西 */
+[data-mm]:focus,[data-mm]:focus-visible{outline:none}
+/* 换模型时勾是画出来的（路径带 pathLength="1"） */
+@keyframes mm-check-draw{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
 
 /* —— 按下反馈（use:pressable 的 CSS 侧）——
    纪律：按下干脆(90ms 无过冲)、松手才弹（弹簧在 JS 侧）。CSS 只负责消费 --press-s。

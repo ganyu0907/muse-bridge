@@ -3,12 +3,29 @@ import type { Block, Msg, Turn } from "../agent/turn.ts";
 import type { StreamEvent, StopReason } from "../agent/events.ts";
 import type { AdapterConfig, Capabilities, ProviderAdapter } from "./types.ts";
 import { readSSE } from "./sse.ts";
-import { httpErrorEvent, streamErrorEvent } from "./classify.ts";
+import { httpErrorEvent, rejectsReasoningReplay, streamErrorEvent } from "./classify.ts";
+import { deltaDetails, replayDetails } from "./reasoning-details.ts";
 import { observeWire } from "./wire-fingerprint.ts";
+import { fetchReconnect } from "../net-proxy.ts";
 import { TOOL_PROGRESS_EVERY_MS } from "./anthropic.ts";
-import { modelLimits, modelSpec, modelSupportsImages, modelSupportsVideo, modelSupportsAudio, providerMediaBudget } from "../catalog.ts";
-import { localModelBaseUrl } from "../localai.ts";
-import { applyCustomThinking } from "../custom-tiers.ts";
+import { hostedTiers, modelLimits, modelSpec, modelSupportsImages, modelSupportsVideo, modelSupportsAudio, providerMediaBudget } from "../catalog.ts";
+import { applyCustomThinking, floorTierWhenNoOff } from "../custom-tiers.ts";
+import { MK } from "../model-knowledge.ts";
+import { applyCustomParams } from "../custom-params.ts";
+
+// 必须思考的型号上，旁路请求在输出上限之外多给的推理余量（实测最低档的推理用量在一百到几百 token）
+const SIDE_REASONING_HEADROOM = 2048;
+
+// OpenAI 自家的端点（含 Azure）：消息上的生字段（reasoning_content）一律 400
+const OPENAI_OFFICIAL_RE = /(?:^|\.)openai(?:\.azure)?\.com$/i;
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
 
 const DEFAULTS = {
   contextWindow: 128_000,
@@ -37,31 +54,78 @@ export function createOpenAIAdapter(cfg: AdapterConfig): ProviderAdapter {
     compactAt: limits.compactAt,
     mediaBudget: providerMediaBudget(cfg.provider, cfg.model),
   };
-  // 本机两台引擎同属 local 这一家、端口不同：Strata 那个型号去 8081（localai.ts），其余照会话里的地址
-  const baseUrl = ((cfg.provider === "local" ? localModelBaseUrl(cfg.model) : undefined) ?? cfg.baseUrl ?? DEFAULTS.baseUrl).replace(/\/$/, "");
+  const baseUrl = (cfg.baseUrl ?? DEFAULTS.baseUrl).replace(/\/$/, "");
   const custom = cfg.custom;
-  // Kimi and MiMo require the original reasoning trace on subsequent tool
-  // turns; keep it in the neutral transcript and replay as reasoning_content.
-  // 自定义服务：标了「不发参数也会思考」的型号（小米、Kimi、GLM-5.3 经第三方接进来）或服务上打开了「回传思考」时同样回传。
-  const replayReasoning = cfg.provider === "kimi" || cfg.provider === "mimo" || Boolean(custom && (custom.replayReasoning || custom.model?.alwaysThinks));
+  const host = cfg.host;
+  // 线路：自定义服务看实际上游主机（地址是本机网关），自带厂商看直连地址。同一个型号在百炼、OpenRouter、直连上
+  // 要的思考参数与回传写法不一样（model-knowledge 的 routeOf / replayOf，工具循环里逐线路实测）
+  const route = MK.routeOf(custom ? custom.upstreamHost : host?.upstreamHost || baseUrl);
+  const replay = MK.replayOf(cfg.model, { route });
+  // 自带厂商的服务里托管的别家型号（百炼上的 Kimi、GLM、DeepSeek……）：不走这家厂商的分支，按它自己的档位表发
+  const hosted = custom ? undefined : hostedTiers(cfg.provider, cfg.model, host?.model, host?.upstreamHost || baseUrl);
+  // 历史思考回传为 reasoning_content：型号表在这条线路上标了的为主（Kimi、MiMo、DeepSeek、GLM-5.3、Qwen……：工具续轮不带回去，
+  // 有的 400，有的接不上调工具前想好的东西）；按档位表发的「不发参数也会思考」的型号、服务上打开了「回传思考」的同样回传。
+  // 厂商 id 只兜底型号表不认识的型号（Kimi / MiMo 直连的新型号先照官方要求回传）。
+  // 开源权重的 Qwen3.8-Flash-Next：chat template 默认 preserve_thinking，不回传就渲染成空思考，服务端前缀缓存从上一条回复起作废。
+  // 服务上的「回传思考」：undefined = 没声明（自动），false = 用户明确关掉
+  const declaredReplay = custom ? custom.replayReasoning : host?.replayReasoning;
+  const replayReasoning =
+    Boolean(replay) ||
+    Boolean((custom ? custom.model : hosted)?.alwaysThinks) ||
+    declaredReplay === true ||
+    (!MK.tableEntry(cfg.model) && (cfg.provider === "kimi" || cfg.provider === "mimo"));
+  // 没有思考原文的工具轮也带空串：只给 DeepSeek（思考模式下带工具调用的历史轮缺 reasoning_content 就 400，会话中途开思考、
+  // 从别家换过来的都恢复不了；关思考时带着也无害——实测）；别家不带也照收，不去动它们的请求体
+  const replayEmpty = replayReasoning && MK.tableEntry(cfg.model)?.think === "deepseek";
+  // 型号表不认识的型号：历史里出自 reasoning_content 的思考原样回传（这条线路的流里给过它，多半也收它；不回传的话工具续轮
+  // 接不上调用前想好的东西）。只在服务没声明时自动这么做——明确关掉的（例如收到 reasoning_content 就 400 的线路）不发；
+  // OpenAI 官方端点不收消息上的生字段，不发
+  const upstream = custom ? custom.upstreamHost ?? "" : host?.upstreamHost || hostOf(baseUrl);
+  const replaySeen = declaredReplay === undefined && !replayReasoning && !MK.tableEntry(cfg.model) && !OPENAI_OFFICIAL_RE.test(upstream);
+  // 并行工具调用：默认不并行的线路显式打开（百炼的 parallel_tool_calls 默认 false、llama.cpp 的 llama-server 同样默认 false，
+  // 不发就一轮只出一个调用）。别的线路默认就允许，不发这个字段（有的端点不认）。本机模型插件的路由按引擎再改（Strata 删掉）
+  const sendParallel =
+    route === "dashscope" ||
+    cfg.provider === "qwen" ||
+    (Boolean(custom) && MK.isLocalHost(upstream));
+  // 按档位表发的型号：自定义服务的，或托管在自带厂商服务里的别家型号
+  const tiered = custom ? custom.model : hosted;
+  // OpenRouter 的 reasoning_details（reasoning-details.ts）：带工具调用的回合原样回传才接得上推理。认得出是 OpenRouter 的线路回传；
+  // 经本机网关、拿不到上游身份的自定义服务按「响应里出现过」决定（思考块上记着 details 才有东西可传）。明确关掉回传思考的不传
+  const replayDetailsOn = declaredReplay !== false && (route === "openrouter" || (Boolean(custom) && !upstream));
+  // 端点因为回传的思考字段拒收过（火山方舟这类见到 reasoning_content 就 400）：这个会话之后都不再回传（只在这个适配器里记，
+  // 不改服务配置；换型号 / 重启后重建适配器会再试一次）
+  let replayRefused = false;
 
   return {
     id: cfg.provider,
     model: cfg.model,
     capabilities,
     async *stream(turn: Turn, signal?: AbortSignal): AsyncIterable<StreamEvent> {
-      let body = encode(turn, cfg.model, capabilities, replayReasoning);
+      const replayOk = !replayRefused;
+      let body = encode(turn, cfg.model, capabilities, replayReasoning && replayOk, replayEmpty && replayOk, replaySeen && replayOk, replayDetailsOn && replayOk);
       const level = turn.budget.thinking ?? "off";
       const on = level !== "off";
       // Each OpenAI-compatible vendor gates reasoning differently — these mirror
       // the per-model effort ladders declared in catalog.ts.
-      if (custom) {
-        // 自定义服务：不看厂商 id，按型号的档位表发（会话档 → 槽 → 档位，custom-tiers.ts；写法同 Claude 外接，共用 applyTier）。
-        // 「默认」档 / 没登记的型号什么都不发。输出上限字段按服务设置（OpenAI 自家推理模型要 max_completion_tokens）。
-        body = applyCustomThinking(body, custom.model, level, { protocol: "openai" });
-        if (custom.maxTokensField === "max_completion_tokens" && body.max_tokens !== undefined) {
-          body.max_completion_tokens = body.max_tokens;
-          delete body.max_tokens;
+      if (custom || hosted) {
+        // 自定义服务、自带厂商服务里的别家型号：不看厂商 id，按型号的档位表发（会话档 → 槽 → 档位，custom-tiers.ts；写法同 Claude 外接，
+        // 共用 applyTier）。「默认」档 / 没登记的型号什么都不发。
+        // 旁路请求（不带工具、思考 off：压缩摘要、记忆提取、辅助模型）遇到关不掉思考的型号：发它最低的一档并留出推理余量，
+        // 不然上游按默认档想、把小小的输出上限整段吃光，正文为空（custom-tiers.ts floorTierWhenNoOff）。主循环不走这里：
+        // 它总带工具，用户选的「默认」档就是什么都不发。
+        const floor = turn.tools.length ? "" : floorTierWhenNoOff(tiered, level);
+        if (floor && tiered) {
+          body = MK.applyTier(body, tiered, floor, { protocol: "openai" });
+          if (typeof body.max_tokens === "number") {
+            body.max_tokens = Math.max(body.max_tokens, Math.min(body.max_tokens + SIDE_REASONING_HEADROOM, capabilities.maxOutputTokens));
+          }
+        } else body = applyCustomThinking(body, tiered, level, { protocol: "openai" });
+        if (MK.tableEntry(cfg.model)?.think === "qwen38-open") body = openQwenKwargs(body);
+        // OpenRouter 上的 Claude：Anthropic 的缓存要显式标记才生效——顶层放一个 cache_control，OpenRouter 自动把断点推进到最后
+        //（实测第二发整段命中；不带则每轮全价、首字也慢）。别家在 OpenRouter 上是自动缓存，不用管。
+        if (route === "openrouter" && /^(?:claude-|opus-|sonnet-|haiku-|fable-)/.test(MK.bareModelId(cfg.model))) {
+          body.cache_control = { type: "ephemeral" };
         }
       } else if (cfg.provider === "openai") {
         // DeepSeek: thinking:{type} + reasoning_effort. 自 V4.1-Flash
@@ -75,7 +139,10 @@ export function createOpenAIAdapter(cfg: AdapterConfig): ProviderAdapter {
         }
       } else if (cfg.provider === "qwen") {
         body.enable_thinking = on;
-        if (on && /qwen3\.8/i.test(cfg.model)) {
+        if (on && /^qwen-?4(?![.\d])/i.test(cfg.model)) {
+          // Qwen4：reasoning_effort 五档都是真档位（low / medium / high / xhigh / max，推理量逐级变多；minimal 归 low，2026-11-17 实测）
+          body.reasoning_effort = level === "minimal" ? "low" : ["low", "medium", "high", "xhigh", "max"].includes(level) ? level : "medium";
+        } else if (on && /qwen3\.8/i.test(cfg.model)) {
           // Qwen3.8：官方档位是 reasoning_effort low / medium / xhigh（默认 xhigh；high、max 是 xhigh 的别名，
           // minimal 是 low 的别名，其余值 400——实测回包列出了全部可选值）。与 thinking_budget 互斥（同时给实测 400）。
           // 以前走 thinking_budget 8k/16k/32k，把官方的三档硬截成了自定预算。旧会话里存的 high/max 照官方别名落到 xhigh。
@@ -97,7 +164,9 @@ export function createOpenAIAdapter(cfg: AdapterConfig): ProviderAdapter {
         // tools. Bare enable_search (default strategy) grounds fine alongside
         // function calling. Proof: without it qwen3.7-plus answered the STALE
         // deepseek-chat/-reasoner; with it, the current deepseek-v4-pro/-flash.
-        body.enable_search = true;
+        // 只在带工具的请求（主循环、子 agent）上开：压缩摘要、记忆提取、辅助模型这些旁路只该基于会话内容，
+        // 开着搜索既可能把网页内容混进摘要，又按次计费、搜索结果还计入输入 token。
+        if (turn.tools.length) body.enable_search = true;
       } else if (cfg.provider === "zhipu") {
         // Zhipu GLM: reasoning trace streams in delta.reasoning_content (handled
         // below). glm-5.2 takes reasoning_effort (high/max); glm-5 is on/off only.
@@ -133,37 +202,48 @@ export function createOpenAIAdapter(cfg: AdapterConfig): ProviderAdapter {
         body.max_completion_tokens = body.max_tokens;
         delete body.max_tokens;
         delete body.reasoning_effort;
-      } else if (cfg.provider === "local") {
-        // 本机 llama.cpp。Qwen3.8 把思考档位做在 chat template 里，顶层的
-        // reasoning_effort 不起作用（llama-server 直接忽略未知字段，不会报错，
-        // 所以走错通道的表现是「档位调了却没反应」而不是 400）——必须经
-        // chat_template_kwargs 下发。R4（#40）：按本机实际加载的模板——只认
-        // low / medium / xhigh（'high' 被模板改写成 xhigh），别的值 raise_exception、
-        // llama-server 拒掉整个请求；关思考是 enable_thinking:false（模板输出空的
-        // <think></think>），不是 none。什么都不发则默认 xhigh，「画个圆」也要想上几分钟。
-        const extras = (body.chat_template_kwargs ?? {}) as Record<string, unknown>;
-        // 菜单的顶档就叫 xhigh（与模板同名）；旧会话 / 保存的选择里的 high、max 当年发的就是 xhigh，照旧。
-        body.chat_template_kwargs =
-          level === "off"
-            ? { ...extras, enable_thinking: false }
-            : { ...extras, reasoning_effort: level === "low" || level === "minimal" ? "low" : level === "medium" ? "medium" : "xhigh" };
       }
+      // 这条线路回传历史思考时要多带的参数（DashScope 上 Qwen 的 preserve_thinking）
+      if (replayReasoning && replay?.body) body = MK.deepMerge(body, replay.body);
+      // 模型中心里给这个型号设的调用参数（温度、停止序列、额外请求体里的 "openai": {…}）与服务的输出上限字段名
+      //（OpenAI 自家推理模型要 max_completion_tokens）：自带厂商同样认。调用参数要在改字段名之前写
+      body = applyCustomParams(body, custom ? custom.model?.params : host?.params, "openai", capabilities.maxOutputTokens);
+      if ((custom ? custom.maxTokensField : host?.maxTokensField) === "max_completion_tokens" && body.max_tokens !== undefined) {
+        body.max_completion_tokens = body.max_tokens;
+        delete body.max_tokens;
+      }
+      if (sendParallel && Array.isArray(body.tools) && body.tools.length && body.parallel_tool_calls === undefined) body.parallel_tool_calls = true;
       observeWire(turn, "openai", body);
       const url = `${baseUrl}/chat/completions`;
-      const res = await fetch(url, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          // 自定义服务：鉴权方式（Bearer / 无……）和自定义请求头按服务设置
-          ...(custom ? custom.headers : { authorization: `Bearer ${cfg.apiKey}` }),
-        },
-        body: JSON.stringify(body),
-        signal,
-        ...(custom?.noRedirect ? { redirect: "error" as const } : {}),
-      });
+      const send = () =>
+        fetchReconnect(url, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            // 自定义服务：鉴权方式（Bearer / 无……）和自定义请求头按服务设置
+            ...(custom ? custom.headers : { authorization: `Bearer ${cfg.apiKey}` }),
+          },
+          body: JSON.stringify(body),
+          signal,
+          ...(custom?.noRedirect ? { redirect: "error" as const } : {}),
+        });
+      let res = await send();
+      let raw: string | null = null;
+      // 回传的思考字段被拒（classify.ts rejectsReasoningReplay）：这个会话之后不再回传，去掉这些字段重发一次
+      if (!res.ok && hasReplayedReasoning(body)) {
+        raw = await safeText(res);
+        if (rejectsReasoningReplay(res.status, raw)) {
+          replayRefused = true;
+          stripReplayedReasoning(body);
+          console.log(`[openai] ${hostOf(url) || "endpoint"} (${cfg.model}) rejected replayed reasoning (HTTP ${res.status}) — not replaying it for the rest of this session; retrying once`);
+          observeWire(turn, "openai", body, "replay-refused"); // 历史的编码变了：报备给前缀判定器
+          res = await send();
+          raw = null;
+        }
+      }
 
       if (!res.ok || !res.body) {
-        let raw = await safeText(res);
+        raw ??= await safeText(res);
         if (cfg.provider === "mimo" && cfg.model === "mimo-v2.6-pro-ultraspeed" &&
             res.status === 400 && /not supported model/i.test(raw)) {
           raw = "当前 MiMo API 端点或密钥未开放 UltraSpeed。请在设置中配置有 UltraSpeed 权限的 API Key/地址，或选择普通 Pro / Flash。\n" + raw;
@@ -217,7 +297,7 @@ export function createOpenAIAdapter(cfg: AdapterConfig): ProviderAdapter {
           const cached = ev.usage.prompt_tokens_details?.cached_tokens ?? ev.usage.prompt_cache_hit_tokens;
           if (typeof cached === "number") cacheReadTokens = cached;
         }
-        // 本机 llama.cpp：最后一块带 timings，cache_n = 这次复用的 KV（前缀没断就接近整段提示）
+        // llama.cpp 系的服务（本机模型插件等）：最后一块带 timings，cache_n = 这次复用的 KV（前缀没断就接近整段提示）
         if (typeof ev.timings?.cache_n === "number") cacheReadTokens = ev.timings.cache_n;
 
         const choice = ev.choices?.[0];
@@ -230,8 +310,15 @@ export function createOpenAIAdapter(cfg: AdapterConfig): ProviderAdapter {
         // DeepSeek-reasoner and some compatible endpoints stream reasoning here.
         // D11：OpenRouter / 部分 vLLM、Ollama 版本用 delta.reasoning（字符串）或 reasoning_details[].text——同一块只取一种，别重复。
         const reasoning = reasoningText(delta);
-        if (reasoning) {
-          yield { e: "thinking_delta", text: reasoning };
+        // OpenRouter 的结构化条目原样收下（加密条目没有明文，也要收：回传时缺了它推理就断）
+        const details = deltaDetails(delta);
+        if (reasoning || details.length) {
+          yield {
+            e: "thinking_delta",
+            text: reasoning,
+            ...(typeof delta.reasoning_content === "string" && delta.reasoning_content ? { wire: "reasoning_content" as const } : {}),
+            ...(details.length ? { details } : {}),
+          };
         }
 
         if (Array.isArray(delta.tool_calls)) {
@@ -239,7 +326,7 @@ export function createOpenAIAdapter(cfg: AdapterConfig): ProviderAdapter {
             const idx = tc.index ?? 0;
             let slot = toolCalls.get(idx);
             if (!slot) {
-              slot = { id: tc.id ?? `call_${idNonce}_${idx}`, name: "", argsBuf: "" };
+              slot = { id: tc.id || `call_${idNonce}_${idx}`, name: "", argsBuf: "" };
               toolCalls.set(idx, slot);
             }
             if (tc.id) slot.id = tc.id;
@@ -262,7 +349,11 @@ export function createOpenAIAdapter(cfg: AdapterConfig): ProviderAdapter {
       // Flush accumulated tool calls once the stream is complete. Malformed
       // argument JSON (truncated stream, model glitch) is NOT silently swallowed
       // into {} — the loop feeds the parse error back so the model can re-issue.
-      for (const [, slot] of [...toolCalls.entries()].sort((a, b) => a[0] - b[0])) {
+      // 同一次响应里 id 重复（有的端点每个调用都回同一个 id）就给后来的重新编号：tool 结果按 id 配对，重复了配不上
+      const seenIds = new Set<string>();
+      for (const [idx, slot] of [...toolCalls.entries()].sort((a, b) => a[0] - b[0])) {
+        if (seenIds.has(slot.id)) slot.id = `call_${idNonce}_${idx}`;
+        seenIds.add(slot.id);
         let args: Record<string, unknown> = {};
         let argsError: string | undefined;
         try {
@@ -283,6 +374,24 @@ export function createOpenAIAdapter(cfg: AdapterConfig): ProviderAdapter {
       yield { e: "turn_done", stopReason };
     },
   };
+}
+
+// 开源权重的 Qwen3.8-Flash-Next（vLLM / SGLang / llama.cpp 自己部署）：开关与档位只认 chat_template_kwargs，顶层的
+// enable_thinking / reasoning_effort 不生效（vLLM 实测关思考照样想）。知识层改对之前识别出来、已经存进 providers.json 的
+// 档位表是 DashScope 写法（顶层），用户没改过也不会自己重算——发之前搬进 chat_template_kwargs（已经在里面的不动）；
+// DashScope 专属的 enable_search / search_options 去掉。
+export function openQwenKwargs(body: Record<string, any>): Record<string, any> {
+  const moved: Record<string, unknown> = {};
+  for (const k of ["enable_thinking", "reasoning_effort"]) {
+    if (k in body) {
+      moved[k] = body[k];
+      delete body[k];
+    }
+  }
+  delete body.enable_search;
+  delete body.search_options;
+  if (Object.keys(moved).length) body.chat_template_kwargs = { ...moved, ...((body.chat_template_kwargs ?? {}) as Record<string, unknown>) };
+  return body;
 }
 
 // 流式增量里的思考原文：reasoning_content（DeepSeek、Kimi、智谱、小米、通义、llama.cpp）> reasoning（OpenRouter、部分 vLLM / Ollama）
@@ -314,13 +423,25 @@ function mapStop(reason: string): StopReason {
 
 // ── Encode neutral Turn -> OpenAI Chat Completions request body ──────────────
 
-function encode(turn: Turn, model: string, caps: Capabilities, replayReasoning = false) {
+// 请求体里有没有回传的思考字段；去掉它们（端点拒收时的退路）
+function hasReplayedReasoning(body: Record<string, unknown>): boolean {
+  return Array.isArray(body.messages) && body.messages.some((m: any) => m && ("reasoning_content" in m || "reasoning_details" in m));
+}
+function stripReplayedReasoning(body: Record<string, unknown>): void {
+  for (const m of Array.isArray(body.messages) ? (body.messages as any[]) : []) {
+    if (!m || typeof m !== "object") continue;
+    delete m.reasoning_content;
+    delete m.reasoning_details;
+  }
+}
+
+function encode(turn: Turn, model: string, caps: Capabilities, replayReasoning = false, replayEmpty = false, replaySeen = false, replayDetailsOn = false) {
   const messages: any[] = [];
 
   const system = systemString(turn.system);
   if (system) messages.push({ role: "system", content: system });
 
-  for (const m of turn.messages) messages.push(...encodeMsg(m, replayReasoning));
+  for (const m of turn.messages) messages.push(...encodeMsg(m, replayReasoning, replayEmpty, replaySeen, replayDetailsOn));
 
   const body: Record<string, unknown> = {
     model,
@@ -350,7 +471,7 @@ function systemString(system: Turn["system"]): string {
 // One neutral message can expand into several OpenAI messages: tool_result
 // blocks must become their own `role:"tool"` messages (OpenAI has no neutral
 // tool role — results ride in a user message in our model).
-function encodeMsg(m: Msg, replayReasoning = false): any[] {
+function encodeMsg(m: Msg, replayReasoning = false, replayEmpty = false, replaySeen = false, replayDetailsOn = false): any[] {
   const out: any[] = [];
   const toolResults = m.content.filter((b) => b.t === "tool_result");
   const rest = m.content.filter((b) => b.t !== "tool_result");
@@ -365,7 +486,7 @@ function encodeMsg(m: Msg, replayReasoning = false): any[] {
       // but replayed as reasoning_content where the vendor mandates it (Kimi's
       // K2.7 Preserved Thinking / K3 tool loops).
       else if (b.t === "thinking") {
-        if (replayReasoning && b.text) thinkParts.push(b.text);
+        if ((replayReasoning || (replaySeen && b.wire === "reasoning_content")) && b.text) thinkParts.push(b.text);
       } else if (b.t === "tool_call") {
         toolCalls.push({
           id: b.id,
@@ -386,10 +507,21 @@ function encodeMsg(m: Msg, replayReasoning = false): any[] {
     // and 400s, so the session can never continue. An empty string counts as
     // "set", so only leave content null when tool_calls carry the message.
     msg.content = textParts.join("") || (toolCalls.length ? null : "");
-    if (thinkParts.length) msg.reasoning_content = thinkParts.join("\n");
+    // DeepSeek：带工具调用的轮没有思考原文（别家留下的、关思考时产生的）也要带空串，缺了就 400
+    // 几块思考按流里的样子接起来（旧会话一条消息只有一块，结果不变）
+    if (thinkParts.length || (replayEmpty && toolCalls.length)) msg.reasoning_content = thinkParts.join("");
+    // OpenRouter：reasoning_details 按块的顺序原样接回去（不改、不重排）
+    const details = replayDetailsOn ? replayDetails(rest) : null;
+    if (details) msg.reasoning_details = details;
     if (toolCalls.length) msg.tool_calls = toolCalls;
     out.push(msg);
   } else {
+    // tool_result 块 -> role:"tool" 消息（按 tool_call_id 配对），必须紧跟在带 tool_calls 的 assistant 后面：同一条用户消息里
+    // 结果之后还有正文 / 图时，正文排在 tool 消息之后——排在前面就成了 assistant(tool_calls) → user → tool，严格的端点直接 400
+    for (const b of toolResults) {
+      if (b.t !== "tool_result") continue;
+      out.push({ role: "tool", tool_call_id: b.id, content: toolMessageText(b) });
+    }
     // user: text/image content becomes one user message (if any).
     const parts = rest.map(userPart).filter(Boolean);
     if (parts.length) {
@@ -399,12 +531,6 @@ function encodeMsg(m: Msg, replayReasoning = false): any[] {
         content: onlyText ? parts.map((p: any) => p.text).join("") : parts,
       });
     }
-  }
-
-  // tool_result blocks -> role:"tool" messages, paired by tool_call_id.
-  for (const b of toolResults) {
-    if (b.t !== "tool_result") continue;
-    out.push({ role: "tool", tool_call_id: b.id, content: toolMessageText(b) });
   }
   return out;
 }

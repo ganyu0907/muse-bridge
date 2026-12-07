@@ -52,6 +52,7 @@ export default {
   '停用账号': 'Disable account',
   '删除': 'Delete',
   '仅管理员（尚不支持多用户）': 'Admin only (multi-user not supported yet)',
+  '只能开给完全信任档': 'Full-trust members only',
   '全局已关（勾了也暂不生效）': 'Off globally (selecting it has no effect for now)',
   '可用': 'Available',
   '未授权': 'No access',
@@ -75,8 +76,8 @@ export default {
   '复制': 'Copy',
   '已用': 'Used',
   '未使用': 'Unused',
-  '普通（user）档没有命令行；能用哪些 agent 在「权限」里按人勾选（新账号默认 Claude + Gemini）。Codex 暂不支持多用户，只给管理员。邀请码一次性。':
-    'The Standard (user) tier has no shell. Choose which agents each person can use under “Manage” (new accounts get Claude + Gemini). Codex doesn’t support multiple users yet and is admin only. Invite codes are single-use.',
+  '普通（user）档没有命令行；能用哪些 agent 在「权限」里按人勾选（新账号默认 Claude + Media Studio）。Codex 暂不支持多用户，只给管理员。邀请码一次性。':
+    'The Standard (user) tier has no shell. Choose which agents each person can use under “Manage” (new accounts get Claude + Media Studio). Codex doesn’t support multiple users yet and is admin only. Invite codes are single-use.',
   '这台主机没开多用户：注册与邀请码关闭，只有管理员（访问令牌 / 扫码）和服务账号能登录。':
     'Multi-user mode is off on this host. Sign-ups and invite codes are disabled. Only admins (access token / QR code) and service accounts can sign in.',
   '关闭': 'Close',
@@ -119,6 +120,8 @@ export default {
   '5 小时': '5-hour',
   '每周': 'Weekly',
   'Pro 无此额度': 'Not on Pro',
+  '无限制': 'Unlimited',
+  '这个号没有 5 小时限额': 'No 5-hour limit on this account',
   '已达上限': 'Limit reached',
   'token 无效或已撤销': 'Token is invalid or revoked',
   'token 无权限': 'Token lacks permission',
@@ -137,6 +140,8 @@ export default {
   '如：主号 / 备用号': 'e.g. Main / Backup',
   '留空＝不改，当前 …{tail}': 'Leave blank to keep current (…{tail})',
   '留空＝用本机登录态': 'Leave blank to use this computer’s sign-in',
+  '套餐': 'Plan',
+  '套餐：setup-token 读不到订阅档位，自动识别分不清 Pro / Max / Ultra 时手动标一下。': 'Plan: a setup-token can’t read the subscription tier. If auto-detect can’t tell Pro / Max / Ultra apart, set it here.',
   '添加': 'Add',
   // 服务端自动起的账号名（SaAccounts 里 accLabel() 只对这两种名字翻译；「默认账号」与 server.js 同值）
   '默认账号': 'Default account',
@@ -151,6 +156,39 @@ export default {
   '每轮都用列表里最靠前的可用号：主号一恢复就切回，备用号只在主号用满时顶上': 'Every turn uses the highest available account in the list. The Bridge switches back to your main account as soon as it resets, and backups only fill in while it’s at its limit.',
   '用满再换：当前号能用就一直用它，用满才换到余量最多的号': 'Switch only when needed: keep using the active account until it hits a limit, then move to the account with the most usage left.',
   '最近的自动切换': 'Recent automatic switches',
+  // 号池智能路由 · 分派方式（account-router.mjs strategy）与智能分派的记录 / 理由
+  '分派方式': 'Routing mode',
+  '智能分派': 'Smart dispatch',
+  '用满再换': 'Fill, then switch',
+  '回到首选号': 'Prefer first account',
+  '每个任务各用一个号：按预计用量、剩余额度、Fable 余量和重置时间挑，并行的任务分到不同的号，一段活不拆到两个号上跑':
+    'Each task gets its own account, picked by expected usage, remaining limits, Fable headroom, and reset times. Parallel tasks run on different accounts, and a stretch of work isn’t split across two accounts.',
+  '所有对话共用当前号，用满才一起换到余量最多的号': 'All conversations share the active account and move together to the account with the most usage left once it’s full.',
+  '所有对话共用列表里最靠前的可用号：主号一恢复就切回，备用号只在主号用满时顶上':
+    'All conversations share the highest available account in the list. The Bridge switches back to your main account as soon as it resets, and backups only fill in while it’s at its limit.',
+  '最近的分派': 'Recent dispatches',
+  '在跑 {n} 个任务': '{n} running',
+  '在跑 {n}': '{n} running',
+  '对话 {id}': 'Conversation {id}',
+  '{name}的子 agent': 'Subagent of {name}',
+  '任务跑到一半、所在的号快用满或撞墙时，在两步之间把它换到别的号，对话不中断':
+    'If a task’s account is almost at its limit or hits it mid-task, The Bridge moves that task to another account between steps without interrupting the conversation',
+  '任务跑到一半、所在的号快用满（98%）或撞墙时，在两步之间把这个任务换到别的号接着跑，对话不中断、不用重发；别的任务不受影响':
+    'If a task’s account is almost at its limit (98%) or hits it mid-task, The Bridge moves that task to another account between steps, so it keeps going without a resend. Other tasks aren’t affected.',
+  '只有这个号剩的额度装得下这段任务': 'Only this account has enough usage left for this stretch of work',
+  '原来的号剩的额度不够跑完这一段，开跑前先换': 'The previous account doesn’t have enough left for this stretch, so it moved before starting',
+  '这个号剩的额度最多': 'This account has the most usage left',
+  '这个号的 Fable 额度剩得最多': 'This account has the most Fable usage left',
+  '放在这个号上不占 Fable 额度，留给 Fable 任务': 'Running it here doesn’t use up capacity Fable tasks need',
+  '放在这个号上不占 Opus 额度': 'Running it here doesn’t use up Opus capacity',
+  '放在这个号上不占 Sonnet 额度': 'Running it here doesn’t use up Sonnet capacity',
+  '这个号的额度快重置了，先用掉': 'This account’s limit resets soon, so it’s used first',
+  '和在跑的任务分开，各用各的号': 'Kept apart from running tasks so each uses its own account',
+  '跟主任务在同一个号上': 'Same account as its main task',
+  '各号都快满了，挑了最空的': 'Every account is almost full, so the emptiest one was picked',
+  '只有这个号能用': 'This is the only account available',
+  '**智能分派**：每个对话（以及它的子 agent）各用一个号，开跑前按这一段预计要用多少挑**装得下的号**，一段活不拆到两个号上跑；并行的对话分到不同的号。Opus 任务优先放到 Fable 已用完（或没有 Fable）的号上，把共用额度留给 Fable 任务；Fable 任务放到 Fable 剩得最多的号上；快重置的额度先用掉。':
+    '**Smart dispatch**: each conversation (and its subagents) uses its own account. Before each stretch of work, The Bridge estimates how much it will use and picks **an account that can fit it**, so work isn’t split across two accounts, and parallel conversations go to different accounts. Opus tasks go first to accounts whose Fable limit is used up (or that have no Fable), leaving shared capacity for Fable tasks; Fable tasks go to the account with the most Fable left; limits that reset soon get used first.',
   '{time} 前不用': 'Paused until {time}',
   '{time} 重置': 'Resets {time}',
   '{day} {time} 重置': 'Resets {day} {time}',

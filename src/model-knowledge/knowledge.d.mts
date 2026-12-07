@@ -3,7 +3,7 @@
 
 export type Protocol = "anthropic" | "openai" | "gemini";
 export type ThinkingKind = "none" | "budget" | "adaptive" | "effort";
-export type Source = "api" | "table" | "probe" | "guess" | "default" | "user";
+export type Source = "api" | "table" | "public" | "probe" | "guess" | "inherit" | "default" | "user";
 export type TierValue = string | number | boolean | Record<string, unknown> | null;
 
 export interface Tier {
@@ -34,6 +34,8 @@ export interface MediaBudget {
   maxImages?: number;
   maxBytes?: number;
   keepRecent?: number;
+  // 单张图的上限（解码后的字节）：超了就在发请求前压到这以内（dimensio agent/media-budget.ts 的 fitImageBytes）
+  maxImageBytes?: number;
 }
 
 export interface TableEntry {
@@ -46,6 +48,14 @@ export interface TableEntry {
   think?: string;
   dflt?: string;
   media?: Readonly<MediaBudget>;
+  // OpenAI 协议下把历史思考回传为 reasoning_content：true = 所有线路，线路名数组 = 只在这些线路上（routeOf 的结果）
+  replay?: boolean | readonly string[];
+}
+
+export interface ReplayPolicy {
+  field: "reasoning_content";
+  empty: boolean;
+  body: Record<string, unknown> | null;
 }
 
 export interface ApiCaps {
@@ -57,6 +67,8 @@ export interface ApiCaps {
   kind?: "other";
   reasoning?: boolean;
   effortIds?: string[];
+  effortOff?: boolean;
+  effortDefault?: string;
   alwaysThinks?: boolean;
 }
 
@@ -73,15 +85,21 @@ export const BUDGET_SCALE: Readonly<Record<string, number>>;
 
 export function bareModelId(id: unknown): string;
 export function guessKind(id: unknown, apiType?: unknown): "chat" | "other";
-export function thinkingTemplate(key: string, protocol: Protocol | string, opts?: { dflt?: string }): ThinkingShape | null;
+export function thinkingTemplate(key: string, protocol: Protocol | string, opts?: { dflt?: string; route?: string; id?: string }): ThinkingShape | null;
 export function tableEntry(id: unknown): TableEntry | null;
+/** 型号表认不出时，同系列最近的旧版本（glm-5.5 → glm-5.4）。 */
+export function inheritEntry(id: unknown): { entry: TableEntry; from: string } | null;
+export function replayOf(id: unknown, opts?: { route?: string }): ReplayPolicy | null;
+export function replaysThinking(id: unknown, opts?: { route?: string }): boolean;
+/** 服务地址（或主机名）→ 线路（"openrouter"、"dashscope"；其余回 ""）。 */
+export function routeOf(baseUrlOrHost: unknown): string;
 export function fromApi(x: unknown): ApiCaps;
 export function parseModelList(j: unknown): unknown[] | null;
 export function modelIdOf(x: unknown): string;
 export function labelOf(x: unknown, id: string): string;
 export function guessModel(
   id: string,
-  opts?: { protocol?: Protocol | string; api?: unknown; defaults?: { contextWindow?: number; maxOutput?: number } | null },
+  opts?: { protocol?: Protocol | string; api?: unknown; defaults?: { contextWindow?: number; maxOutput?: number } | null; route?: string },
 ): ModelCaps;
 
 export function fixKnownBaseUrl(protocol: string, baseUrl: string): string;

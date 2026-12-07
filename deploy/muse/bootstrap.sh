@@ -2,7 +2,7 @@
 # Muse Bridge · Muse VM 一键部署与运维。给 Muse 的 agent 用，说明书见同目录 MUSE.md。
 #
 # 安装 / 修复（可以重复跑；不给的选项沿用上次的选择）：
-#   bash deploy/muse/bootstrap.sh install [--agents claude|dimensio|claude,dimensio] [--solo|--multi]
+#   bash deploy/muse/bootstrap.sh install [--agents claude|dimensio|claude,dimensio[,agy][,codex]] [--solo|--multi]
 #                                         [--domain 主机名 --tunnel-token 令牌] [--claude-token 令牌] [--lang en|zh]
 #                                         [--auto-report on|off]
 #   --lang：结果块用哪种语言打印（用户不说中文就给 en）；不给沿用上次，默认 zh
@@ -12,9 +12,9 @@
 # 日常：
 #   status [--local]                公网地址、版本、各服务与健康状态（--local 不访问公网地址）
 #   set-claude-token T              写入 Claude 订阅令牌（claude setup-token 生成）并重启 bridge
-#   set-api-key 变量名 值            给 dimensio 填一家模型厂商的 key（如 ANTHROPIC_API_KEY sk-…），顺带放行这家的接口网站
+#   set-api-key 变量名 值            往 dimensio 的 .env 写一家厂商的 key，顺带放行这家的接口网站（模型中心接管后只有 MIMO_SEARCH_API_KEY 还起作用，其余照实提示去网页模型中心填）
 #   allow-sites [网站或地址…]         趁用户在场把要用到的网站访问一遍、让审核卡弹出来（不给参数 = 按现在的配置算）
-#   set-agents LIST                 改启用的 agent（claude / dimensio / claude,dimensio）
+#   set-agents LIST                 改启用的 agent（claude / dimensio / claude,dimensio，可再加 ,agy = Antigravity、,codex = Codex，都是实验性、默认不开）
 #   set-users solo|multi            只自己用（关注册）/ 多人用（开注册与邀请码）
 #   set-domain 主机名 隧道令牌       换成自己域名的固定地址（Cloudflare 命名隧道）
 #   use-quick-tunnel                换回 trycloudflare 临时地址
@@ -126,8 +126,30 @@ running_dir() {
   [ -z "$d" ] || echo "$d"
 }
 agents_label() {
-  if [ "$UI_LANG" = en ]; then case "$1" in claude) echo 'Claude Code only' ;; dimensio) echo 'dimensio only' ;; *) echo 'Claude Code + dimensio' ;; esac; return; fi
+  # $1 是规范名单（norm_agents）：主 agent 在前，可选的 agy、codex 接在后面
+  local base="${1%%,agy*}" extra="" main
+  base="${base%%,codex*}"
+  agents_has "$1" agy && extra="$extra + Antigravity"
+  agents_has "$1" codex && extra="$extra + Codex"
+  if [ -n "$extra" ]; then
+    case "$base" in claude) main='Claude Code' ;; dimensio) main='dimensio' ;; *) main='Claude Code + dimensio' ;; esac
+    if [ "$UI_LANG" = en ]; then echo "$main$extra (experimental)"; else echo "$main$extra（实验性）"; fi
+    return
+  fi
+  if [ "$UI_LANG" = en ]; then
+    case "$1" in claude) echo 'Claude Code only' ;; dimensio) echo 'dimensio only' ;; *) echo 'Claude Code + dimensio' ;; esac; return
+  fi
   case "$1" in claude) echo '只有 Claude Code' ;; dimensio) echo '只有 dimensio' ;; *) echo 'Claude Code + dimensio' ;; esac
+}
+# 选了 Codex 时它的运行组件装没装好（结果块用；没选不输出）。装好 = 数据目录里有安装器写的 install.json
+codex_runtime_note() {
+  agents_has "${AGENTS:-}" codex || return 0
+  if compgen -G "$DATA/.bin/codex/*/install.json" >/dev/null; then
+    [ "$UI_LANG" = en ] && echo '; Codex runtime installed' || echo '；Codex 运行组件已装'
+  else
+    [ "$UI_LANG" = en ] && echo '; Codex runtime not installed yet: bridge retries the download on every start (MUSE.md 4.11)' \
+      || echo '；Codex 运行组件还没装好：bridge 每次启动时会自己再下（MUSE.md 4.11）'
+  fi
 }
 # 服务端自己报告的 agent 名单（验收用：跟用户选的对得上才算装对）
 served_agents() { curl -s --noproxy '*' --max-time 5 "http://127.0.0.1:$PORT/api/auth" 2>/dev/null | jq -r '(.agents // []) | join(",")' 2>/dev/null || true; }
@@ -176,7 +198,7 @@ result_block() {
 Status          $st
 Public URL      ${url:-(not available yet)}$( [ "$TUNNEL_MODE" = named ] && echo ' (your own domain, permanent)' || echo ' (temporary; changes when the VM restarts)')
 Admin token     ${token:-(already used to sign in, so it is no longer shown; run reset-token if it is lost)}$( [ -n "$token" ] && echo ' (give it to the user to keep safe; hidden after the first sign-in)')
-Agents          $(agents_label "${AGENTS:-claude,dimensio}") (server reports: ${served:-not up yet})
+Agents          $(agents_label "${AGENTS:-claude,dimensio}") (server reports: ${served:-not up yet})$(codex_runtime_note)
 Users           $( [ "$USERS_MODE" = solo ] && echo 'just me (sign-up off)' || echo 'multi-user (invite codes on)')
 Android app     $( has_apk "${run:-$cur}" && echo 'open the public URL in the phone browser -> Settings -> Plugins -> Android app' || echo "download from GitHub: $APK_GITHUB") (tell the user about it)
 Version         $( [ -n "$run" ] && version_of "$run" || echo 'not running')$( [ -n "$run" ] && [ -n "$cur" ] && [ "$run" != "$cur" ] && echo " ($(version_of "$cur") is installed; switches when nobody is chatting)")
@@ -200,7 +222,7 @@ EOF
 状态        $st
 公网地址    ${url:-（还没拿到）}$( [ "$TUNNEL_MODE" = named ] && echo '（自己的域名，固定不变）' || echo '（临时地址，VM 重启会变）')
 管理员令牌  ${token:-（用户已经用它登录过了，这里不再显示；忘了就跑 reset-token）}$( [ -n "$token" ] && echo '（交给用户存好；他用它登录成功后，这里就不再显示）')
-agent       $(agents_label "${AGENTS:-claude,dimensio}")（服务端报告：${served:-还没起来}）
+agent       $(agents_label "${AGENTS:-claude,dimensio}")（服务端报告：${served:-还没起来}）$(codex_runtime_note)
 使用方式    $( [ "$USERS_MODE" = solo ] && echo '只自己用（注册关闭）' || echo '多人用（可发邀请码）')
 安卓 app    $( has_apk "${run:-$cur}" && echo '手机浏览器打开公网地址 → 设置 → 插件 → 安卓 App 下载安装' || echo "从 GitHub 下载：$APK_GITHUB")（记得告诉用户有这个）
 运行版本    $( [ -n "$run" ] && version_of "$run" || echo 未运行)$( [ -n "$run" ] && [ -n "$cur" ] && [ "$run" != "$cur" ] && echo "（已装好 $(version_of "$cur")，等没人在聊时切换）")
@@ -339,12 +361,22 @@ apply_bridge_declarations() {
   set_bridge_env BRIDGE_HEAP_SNAPSHOT 0
   # Chromium 在 VM 上没有沙箱、起不来：dimensio 不给浏览器工具
   set_bridge_env DIMENSIO_BROWSER off
-  # 不带 Codex 扩展（公开版本来就没有）：扩展中心与 Agent 页都不列
-  set_bridge_env BRIDGE_MODULES_HIDE codex
-  # Gemini · Vertex 扩展随代码带着，但要用户自己的 Google 云凭据：第一次带上它时先关着（主页、成员那里都不出现），
-  # 管理员在 设置 → 扩展 → 功能扩展 打开、在 设置 → Agent → Gemini 上传凭据。之后尊重用户的开关，不再写
+  # Antigravity（agy）和 Codex 是可选的、默认不开：没选时不列（install.sh 同时写 BRIDGE_MODULES_SKIP 让服务端当它没装），
+  # 免得扩展中心里出现一个打开了才发现没装的入口。选了（--agents …,agy,codex / set-agents …）才列
+  set_bridge_env BRIDGE_MODULES_HIDE "$(modules_hide_for "$AGENTS")"
+  # Codex 的运行组件 install.sh 已经从 GitHub 下好；没下成时 bridge 每次启动会自己再下。它默认先走 releases.openai.com，
+  # 那个站没放行时后台下载会停在审核卡上；把 GitHub（github.com 和 release-assets 安装时就放行了）排到最前
+  if agents_has "$AGENTS" codex; then
+    set_bridge_env BRIDGE_CODEX_CLI_SOURCES 'https://github.com/openai/codex/releases/download/rust-v{version}/{asset}'
+  else
+    set_bridge_env BRIDGE_CODEX_CLI_SOURCES ""
+  fi
+  # Media Studio（接替了以前的 Gemini · Vertex 扩展）随代码带着，但模型和 Key 要用户自己接：第一次带上它时先关着
+  # （主页、成员那里都不出现），管理员在 设置 → 扩展 → 功能扩展 打开、在 设置 → 模型中心 接模型。之后尊重用户的开关，不再写。
+  # 早期写的 agents.gemini 由服务端读的时候换成 studio（src/config/agents.mjs 的 RETIRED_AGENTS），已经写过的不用动
   if [ ! -f "$OPS/vertex-offered" ]; then
-    edit_config 'if (.agents.gemini | type) == "boolean" then . else .agents = ((.agents // {}) + {gemini: false}) end'
+    edit_config 'if (.agents.studio | type) == "boolean" or (.agents.gemini | type) == "boolean" then .
+      else .agents = ((.agents // {}) + {studio: false}) end'
     date -u +%FT%TZ > "$OPS/vertex-offered"
   fi
   # 插件：登记 Muse 插件（经 current 链接，换版本不用改）；第一次对齐时关掉 VM 上用不了的内置功能
@@ -567,7 +599,8 @@ cmd_install() {
       *) die "install 不认识的选项：$1" ;;
     esac
   done
-  AGENTS="${AGENTS:-claude,dimensio}"
+  # 规范成 claude,dimensio,agy,codex 的顺序；老 muse.env 里只有 claude / dimensio 的照旧（agy、codex 默认不开）
+  AGENTS="$(norm_agents "${AGENTS:-claude,dimensio}")"     || die "--agents 只认 claude / dimensio，可再加 agy（Antigravity）、codex（Codex），这两个是实验性的；claude、dimensio 至少选一个，agy、codex 不能单独选"
   USERS_MODE="${USERS_MODE:-multi}"
   if [ -n "$domain" ] || [ -n "$tunnel_token" ]; then
     [ -n "$domain" ] && [ -n "$tunnel_token" ] || die "--domain 和 --tunnel-token 要一起给"
@@ -747,11 +780,15 @@ reinstall_current() {
 }
 
 cmd_set_agents() {
-  case "${1:-}" in claude|dimensio|claude,dimensio|dimensio,claude) ;; *) die "用法：set-agents claude | dimensio | claude,dimensio" ;; esac
-  if [ "${MB_DETACHED:-}" != 1 ]; then run_detached set-agents "$@"; return; fi
+  local want; want="$(norm_agents "${1:-}")"     || die "用法：set-agents claude | dimensio | claude,dimensio（可再加 ,agy = Antigravity、,codex = Codex，都是实验性；这两个不能单独选）"
+  if [ "${MB_DETACHED:-}" != 1 ]; then run_detached set-agents "$want"; return; fi
   detached_start
-  say "改装 agent：$(agents_label "$1")"
-  reinstall_current --agents "$1"
+  say "改装 agent：$(agents_label "$want")"
+  reinstall_current --agents "$want"
+  # 被 set-agents 调进来的 install 不放行网站（见 install 末尾）。Codex 的运行组件从已放行的 GitHub 下，装的过程中碰不到
+  # OpenAI 的站点；要是不在这里弹，第一张审核卡会等到用户登录时才出现在「待审核」面板里，登录停着不动。set-agents 总是
+  # 用户自己要的，他在场：把 Codex 要用的站点弹出来让他批
+  if agents_has "$want" codex; then ALLOW_WAIT=120 allow_sites $(codex_sites) || true; fi
 }
 
 cmd_set_users() {
@@ -788,9 +825,11 @@ key_site() {
 }
 # 按现在的配置算出要放行的站点：启用的 agent、已填的 key、自定义模型服务
 configured_sites() {
-  local env="$DATA/dimensio/.env" line name val cp="$DATA/dimensio/custom-providers/providers.json"
+  local env="$DATA/dimensio/.env" line name val cp="$DATA/dimensio/custom-providers/providers.json" hub="$DATA/model-hub/services.json"
   case ",${AGENTS:-claude,dimensio}," in *,claude,*) echo api.anthropic.com ;; esac
   case ",${AGENTS:-claude,dimensio}," in *,dimensio,*) echo html.duckduckgo.com ;; esac   # dimensio 的联网搜索兜底
+  if agents_has "${AGENTS:-}" agy; then agy_sites; fi
+  if agents_has "${AGENTS:-}" codex; then codex_sites; fi
   # 问题反馈的提交通道：装的时候就放行，用户报问题时才不用再批一张卡
   [ -z "$FEEDBACK_HOST_DEFAULT" ] || echo "$FEEDBACK_HOST_DEFAULT"
   # GitHub：看门狗查新版本（latest.json）、bridge 的插件市场（签名索引与插件包）都在 GitHub Release 上，后台定时去拉，
@@ -806,15 +845,43 @@ configured_sites() {
     done < "$env"
   fi
   [ -f "$cp" ] && jq -r '.providers[]?.baseUrl // empty' "$cp" 2>/dev/null | while IFS= read -r u; do site_of "$u"; done
-  # Gemini · Vertex 开着时：换令牌、对话（global 或所选区域）、媒体（默认 us-central1）、Gemini API Key 各一个站点
+  # 模型中心（设置 → 模型中心）里启用着的服务：服务地址和各条线路单独填的地址（本机回环地址不用放行）
+  [ -f "$hub" ] && jq -r '.services[]? | select(.enabled != false) | .baseUrl, (.lines[]?.baseUrl // empty) | select(. != null and . != "")' "$hub" 2>/dev/null \
+    | while IFS= read -r u; do site_of "$u"; done | grep -vE '^(127\.|localhost$|\[?::1)' || true
+  # 模型中心的「ChatGPT 订阅」服务没有接口地址字段：登录换令牌、每小时续期走 auth.openai.com，调模型走 api.openai.com
+  if [ -f "$hub" ] && jq -e 'any(.services[]?; .kind == "chatgpt" and .enabled != false)' "$hub" >/dev/null 2>&1; then
+    echo auth.openai.com
+    echo api.openai.com
+  fi
+  # 用到 Vertex 时（Media Studio 开着，或上传了 Google 云凭据）：换令牌、对话（global 或所选区域）、媒体（默认 us-central1）、Gemini API Key 各一个站点
   vertex_sites
   return 0
 }
-# Gemini · Vertex 要访问的 Google 接口（扩展关着时什么都不输出）。区域跟 config.json 的 vertexLocation / vertexMediaLocation 走
+# 选了 Antigravity（agy）时要访问的 Google 网站：装 CLI（官方安装脚本、版本清单、安装包；CLI 之后也从后两处自动更新）、
+# 对话（bridge 本机的上游转发再发往 Cloud Code 接口）、登录令牌续期与账号信息。登录时打开的 Google 授权页在用户自己的浏览器里，不经这台 VM
+agy_sites() {
+  echo antigravity.google
+  echo antigravity-cli-auto-updater-974169037036.us-central1.run.app
+  echo storage.googleapis.com
+  echo daily-cloudcode-pa.googleapis.com
+  echo cloudcode-pa.googleapis.com
+  echo oauth2.googleapis.com
+  echo www.googleapis.com
+}
+# 选了 Codex 时要访问的 OpenAI 网站：用 ChatGPT 账号时调模型、查额度（chatgpt.com），设备码登录与令牌续期（auth.openai.com），
+# API key 账号（api.openai.com）。运行组件从 GitHub 下（github.com 上面已经列了）；设备码的验证页在用户自己的浏览器里打开，不经这台 VM
+codex_sites() {
+  echo chatgpt.com
+  echo auth.openai.com
+  echo api.openai.com
+}
+# Vertex 要访问的 Google 接口（Media Studio 关着、也没上传 Google 云凭据时什么都不输出）。区域跟 config.json 的 vertexLocation / vertexMediaLocation 走
 vertex_sites() {
   local f="$DATA/config.json" on loc mloc
   [ -f "$f" ] || return 0
-  on="$(jq -r 'if .agents.gemini == false then "0" else "1" end' "$f" 2>/dev/null || echo 0)"
+  # Media Studio 的开关：服务端写的是 agents.studio；早期 Muse 写的 agents.gemini 也算（服务端读的时候同样换成 studio）
+  on="$(jq -r '(if (.agents.studio | type) == "boolean" then .agents.studio else .agents.gemini end) as $s | if $s == false then "0" else "1" end' "$f" 2>/dev/null || echo 0)"
+  [ -f "$DATA/secrets/vertex-credentials.json" ] && on=1
   [ "$on" = 1 ] || return 0
   loc="$(jq -r '.vertexLocation // "global" | if . == "" then "global" else . end' "$f" 2>/dev/null || echo global)"
   mloc="$(jq -r '.vertexMediaLocation // "us-central1" | if . == "" then "us-central1" else . end' "$f" 2>/dev/null || echo us-central1)"
@@ -865,6 +932,26 @@ cmd_set_api_key() {
   { grep -vE "^$key=" "$f" || true; if [ -n "$val" ]; then echo "$key=$val"; fi; } > "$f.new"
   install -m 0600 -o "$SVC_USER" -g "$SVC_USER" "$f.new" "$f"; rm -f "$f.new"
   if [ -n "$val" ]; then echo "已写入 $key（末 4 位 …${val: -4}）"; else echo "已删除 $key"; fi
+  # 模型中心接管了 dimensio 自带适配的厂商之后（服务第一次启动时做的一次性搬家，记在 model-hub/services.json 的
+  # flags.dimensioNative），管理员的 dimensio 只认模型中心里的 Key，.env 里的这一份不再起作用（联网搜索专用的
+  # MIMO_SEARCH_API_KEY 除外）。照实说出来，别让人以为配好了
+  local hub="$DATA/model-hub/services.json" vid="" name=""
+  case "$key" in
+    ANTHROPIC_API_KEY) vid=anthropic ;; OPENAI_API_KEY) vid=openai ;; QWEN_API_KEY) vid=qwen ;; ZHIPU_API_KEY) vid=zhipu ;;
+    KIMI_API_KEY) vid=kimi ;; MIMO_API_KEY) vid=mimo ;; GEMINI_API_KEY) vid=gemini ;;
+  esac
+  if [ -n "$vid" ] && [ -f "$hub" ] && jq -e '.flags.dimensioNative == true' "$hub" >/dev/null 2>&1; then
+    name="$(jq -r --arg v "$vid" '[.services[]? | select(.native == $v)][0].name // empty' "$hub" 2>/dev/null || true)"
+    if [ -n "$name" ]; then
+      echo "注意：这一家已经是「设置 → 模型中心」里的服务「$name」，管理员的 dimensio 用的是那里的 Key，这次写进 .env 的不会替换它。"
+      echo "      换 Key / 删 Key 请用户在网页的模型中心里打开这个服务，在「API Key」一栏操作。"
+    else
+      echo "注意：这台服务器的 dimensio 现在只认「设置 → 模型中心」里的 Key，这次写进 .env 的不会生效。"
+      echo "      请用户在网页的模型中心里点「添加服务」加这一家（步骤见 guide/10-model-hub.md）；下面先把这家的接口网站放行，他加的时候就不会卡住。"
+    fi
+    [ -z "$val" ] || allow_sites "$(key_site "$key" "$val")"
+    return 0
+  fi
   restart_bridge idle
   [ -z "$val" ] || allow_sites "$(key_site "$key" "$val")"
 }

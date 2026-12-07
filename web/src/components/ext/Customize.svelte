@@ -254,6 +254,14 @@
     if (view !== 'mine' && selItem?.type !== 'connector') return;
     if (Date.now() - connStAt > 30_000) untrack(() => loadConnSt());
   });
+  // 有连接失败的（多半是本机服务没开）：页面开着就每 15 秒复查一次，服务一起来状态自己变回已连接
+  const anyConnFailed = $derived(Object.values(connSt).some((s) => s && s.status === 'failed'));
+  $effect(() => {
+    if (member || !loaded || !anyConnFailed || curType !== 'connector') return;
+    if (view !== 'mine' && selItem?.type !== 'connector') return;
+    const tm = setInterval(() => { if (document.visibilityState === 'visible') loadConnSt(); }, 15_000);
+    return () => clearInterval(tm);
+  });
   // 扩展页发起的授权有了结局：把新状态写进来，再取一次服务端的（带「存没存令牌」）
   const seenFlows = new Set();
   $effect(() => {
@@ -300,6 +308,7 @@
     if (!s) return connStBusy ? { k: 'busy', text: '' } : { k: 'local', text: '—' };
     if (s.status === 'connected') return { k: 'ok', text: '' };
     if (s.status === 'needs-auth') return { k: 'auth', text: t('需要登录') };
+    if (s.status === 'failed' && s.offline) return { k: 'local', text: t('未运行') };
     if (s.status === 'failed') return { k: 'fail', text: t('连接失败') };
     if (s.status === 'pending') return { k: 'busy', text: '' };
     return { k: 'local', text: '—' };
@@ -349,12 +358,13 @@
   }
 
   // ═══ 生效 Agent ═══
-  // 全服范围：成员的 Claude 与 dimensio 都加载；Codex 不支持多用户，勾选只影响管理员自己。成员面板：只有 Claude 与 dimensio
+  // 全服范围：成员的 Claude 与 dimensio 都加载；Codex 与 Antigravity 不支持多用户，勾选只影响管理员自己。成员面板：只有 Claude 与 dimensio
   const AGENTS = $derived([
     { key: 'claude', label: 'Claude Code', hint: shared ? t('所有成员下一条消息生效') : t('下一条消息生效') },
     { key: 'dimensio', label: 'dimensio', hint: shared ? t('所有成员新会话生效') : t('新会话生效') },
     { key: 'codex', label: 'Codex', hint: shared ? t('只对管理员生效 · 新会话') : t('新会话生效') },
-  ].filter((a) => (a.key === 'claude' || agentOn(a.key)) && (!member || a.key !== 'codex')));
+    { key: 'agy', label: 'Antigravity', hint: shared ? t('只对管理员生效 · 新会话') : t('新会话生效') },
+  ].filter((a) => (a.key === 'claude' || agentOn(a.key)) && (!member || (a.key !== 'codex' && a.key !== 'agy'))));
   function agentAllowed(item, key) {
     const s = support[item.type]?.[key];
     if (!s) return false;
@@ -364,6 +374,7 @@
   function agentDeniedWhy(item, key) {
     if (item.type === 'plugin') return t('仅 Claude Code 支持插件');
     if (item.type === 'connector' && key === 'codex') return t('Codex 仅支持 stdio 连接器');
+    if (item.type === 'connector' && key === 'agy') return t('Antigravity 仅支持 stdio 连接器');
     return t('该类型不支持');
   }
   async function toggleAgent(item, key) {

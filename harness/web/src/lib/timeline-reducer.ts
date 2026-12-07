@@ -5,7 +5,10 @@
 // Svelte 5 深代理的坑：往 $state 数组 push 字面量之后，要改就改数组里那个代理元素，别改字面量——pushItem 返回的就是它。
 import { toolMeta } from "./icons.ts";
 import { t, tr } from "./i18n.ts";
+import { TASK_NOTIFICATION_KIND, taskNoticeText } from "./task-notice.ts";
+import { WAKEUP_KIND, wakeupNoticeText } from "./wakeup-notice.ts";
 import { discardStreamTurn, findSteerItem, resetStreamTurn, startStreamTurn } from "./stream-turn.ts";
+import { markEnd, markStart } from "./live-clock.ts";
 import type { AgentRun, AskItem, DecidedBy, GoalView, Item, PermissionItem, PlanItem, RecallRef, ToolItem, WorkflowRun } from "./timeline-types.ts";
 
 // U2（X36 第二步）：待送达托盘里的一条插话
@@ -95,7 +98,8 @@ export interface TimelineModel {
   running: boolean;
   activity: string;
   usage: { inTok: number; outTok: number };
-  ctx: { used: number; limit: number };
+  // cacheTtlMs：服务端算好的提示缓存寿命（0 = 没有会过期的缓存；undefined = 老服务端没给，前端按厂商兜底）
+  ctx: { used: number; limit: number; cacheTtlMs?: number };
   preview: { url: string; serviceId: string; publicUrl?: string } | null;
   cfg: any;
   away: boolean;
@@ -230,13 +234,19 @@ export function dropStream(m: TimelineModel, fx: FlushControl) {
 export function settleCursors(m: TimelineModel, fx: FlushControl) {
   flushStream(m, fx); // 缓冲里的尾巴必须先落地，再掐灭游标——否则最后一批字丢了
   if (m.curThinking) {
-    m.curThinking.live = false;
+    endThinking(m.curThinking);
     m.curThinking = null;
   }
   if (m.curText) {
     m.curText.live = false;
     m.curText = null;
   }
+}
+
+// 先记用时再掐灭旗子：界面在 live 变 false 时去读用时
+function endThinking(it: { live: boolean }) {
+  markEnd(it);
+  it.live = false;
 }
 
 export const extractText = (content: any[]): string =>
@@ -265,6 +275,7 @@ function newAgentRun(ev: any): AgentRun {
     phase: ev.phase, status: "running", text: "", steps: [], turns: 0, tokens: 0, cached: Boolean(ev.cached), open: false,
     prompt: typeof ev.prompt === "string" ? ev.prompt : "", provider: String(ev.provider ?? ""), toolCalls: 0,
     startedAt: numOr(ev.startedAt) ?? Date.now(), lastAt: Date.now(),
+    ...(ev.background === true ? { background: true } : {}),
   };
 }
 
@@ -273,7 +284,8 @@ export function agentRunFromMeta(m: any): AgentRun {
   const trail: any[] = Array.isArray(m?.trail) ? m.trail : [];
   return {
     id: String(m?.id ?? ""), label: String(m?.label ?? ""), tier: String(m?.tier ?? "research"), model: String(m?.model ?? ""),
-    status: m?.ok ? "ok" : "fail", text: String(m?.text ?? ""),
+    // 后台子 agent 刚起时落盘的记录还没有结果（status running），跑完由服务端改写成最终的
+    status: m?.status === "running" ? "running" : m?.ok ? "ok" : "fail", text: String(m?.text ?? ""),
     steps: trail.map((s, i) => ({
       id: `${m?.id}:${i}`, name: String(s?.name ?? ""), arg: String(s?.arg ?? ""),
       status: s?.ok ? "ok" : "fail", summary: String(s?.summary ?? ""),
@@ -285,6 +297,7 @@ export function agentRunFromMeta(m: any): AgentRun {
     toolCalls: numOr(m?.toolCalls) ?? trail.length, startedAt: numOr(m?.startedAt), durationMs: numOr(m?.durationMs),
     editedFiles: strList(m?.editedFiles),
     stopReason: typeof m?.stopReason === "string" && m.stopReason !== "completed" ? m.stopReason : undefined,
+    ...(m?.background === true ? { background: true } : {}),
   };
 }
 
@@ -418,6 +431,7 @@ export function reduceTimeline(m: TimelineModel, ev: any, fx: TimelineEffects) {
           m.curText = null;
         }
         m.curThinking = pushItem(m, { kind: "thinking", text: "", open: false, live: true });
+        markStart(m.curThinking);
         m.activity = t("思考中");
       }
       m.pendingThinking += ev.text;
@@ -428,7 +442,7 @@ export function reduceTimeline(m: TimelineModel, ev: any, fx: TimelineEffects) {
         flushStream(m, fx);
         // 正文开场 = 这段思考已结束
         if (m.curThinking) {
-          m.curThinking.live = false;
+          endThinking(m.curThinking);
           m.curThinking = null;
         }
         m.curText = pushItem(m, { kind: "text", text: "", live: true });
@@ -449,6 +463,7 @@ export function reduceTimeline(m: TimelineModel, ev: any, fx: TimelineEffects) {
         output: "",
         open: false,
       }) as ToolItem;
+      markStart(tool);
       m.toolRefs.set(ev.id, tool);
       m.activity = tr(toolMeta(ev.name).verb);
       break;
@@ -749,11 +764,28 @@ export function reduceTimeline(m: TimelineModel, ev: any, fx: TimelineEffects) {
     case "skill_loaded":
       if (typeof ev.name === "string" && ev.name) pushItem(m, { kind: "notice", text: skillLoadedText(ev.name, ev.pkg === true) });
       break;
+    // 会话协作：这一轮跑着时别的会话发来的消息，已在两步之间注入——会话消息卡（不是用户气泡）
+    case "session_message":
+      // 后台任务通知（server/job-notify.ts）也走这条注入通道：它只是一行提示，不是会话消息卡
+      if (ev.kind === TASK_NOTIFICATION_KIND && typeof ev.text === "string") pushItem(m, { kind: "notice", text: taskNoticeText(ev.text) });
+      // 定时唤醒在会话跑着时到点：同样只是一行提示
+      else if (ev.kind === WAKEUP_KIND && typeof ev.text === "string") pushItem(m, { kind: "notice", text: wakeupNoticeText(ev.text) });
+      else if (typeof ev.text === "string" && ev.text) pushItem(m, { kind: "session", text: ev.text, turn: false });
+      break;
+    // 会话协作：StartSession 开出了一个会话——工具行据此链过去（侧栏的台账随列表重拉）
+    case "family_link": {
+      const ref = typeof ev.toolId === "string" ? m.toolRefs.get(ev.toolId) : undefined;
+      if (ref && typeof ev.child === "string") ref.family = { child: ev.child, title: String(ev.title ?? ""), agent: ev.agent === "claude" ? "claude" : "dimensio" };
+      break;
+    }
     // 适配器层的提示：fast mode 撞了自己的限流，这次已改按普通速度重发，之后一段时间不再试 fast
     case "notice":
       if (ev.code === "fast_fallback") {
         const minutes = Math.max(1, Math.round((Number(ev.cooldownMs) || 0) / 60_000));
         pushItem(m, { kind: "notice", text: t("Fast mode 被限流，已改用普通速度，{minutes} 分钟内不再尝试", { minutes }) });
+      } else if (ev.code === "checkpoint_touched") {
+        // 会话层：工作区太大，检查点从这一轮起只备份编辑工具改过的文件
+        pushItem(m, { kind: "notice", text: t("项目较大，检查点只备份编辑工具改过的文件，命令行做的改动无法回滚") });
       }
       break;
     // N45：这一轮开跑时自动召回了哪些——挂到本轮那条用户消息下（从后往前第一条不是插话的用户气泡；镜像端的底座也含这一条）
@@ -798,7 +830,7 @@ export function reduceTimeline(m: TimelineModel, ev: any, fx: TimelineEffects) {
       if (m.preview?.serviceId === ev.serviceId) m.preview = null;
       break;
     case "browser":
-      // agent 的浏览器动了 —— 共享浏览器是全局单例，数据全局记；面板自动展开只给前台。
+      // agent 的浏览器动了 —— 记不记由 setBrowser 定（按会话各开一份时只记前台会话的）；面板自动展开只给前台。
       // edge = 动的是用户自己的 Edge / Chrome（经扩展）：用户就在那个窗口里看着，再把内置浏览器面板拉出来只是挡视线（10-20 维护者报的 bug）
       fx.setBrowser(ev.url);
       if (fx.foreground && !ev.edge) fx.openBrowserPane();
@@ -810,7 +842,7 @@ export function reduceTimeline(m: TimelineModel, ev: any, fx: TimelineEffects) {
       m.usage = { inTok: ev.totalInputTokens, outTok: ev.totalOutputTokens };
       break;
     case "context":
-      m.ctx = { used: ev.usedTokens, limit: ev.limitTokens };
+      m.ctx = { used: ev.usedTokens, limit: ev.limitTokens, cacheTtlMs: typeof ev.cacheTtlMs === "number" ? ev.cacheTtlMs : m.ctx?.cacheTtlMs };
       if (ev.compacted) pushItem(m, { kind: "notice", text: t("上下文已压缩") });
       if (m.running && m.activity === ACTIVITY_COMPACTING) m.activity = t("思考中"); // U3：整理完了
       // R3：连接失败时服务端在等网络 / 本机模型加载，不是卡死；停止键照常有效。

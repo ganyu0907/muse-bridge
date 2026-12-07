@@ -15,7 +15,6 @@
   import { layout } from '../../lib/layout.svelte.js';
   import { pushBackLayer } from '../../lib/nav.js';
   import { SI, agentMark } from '../../lib/settingsIcons.js';
-  import { ovUrl } from '../../lib/overlay.svelte.js';
   import { t, tc, tr } from '../../lib/i18n.js';
   import { sa, loadOverview, loadLimits, loadActive, loadUsers, loadAccounts, loadDevs, loadPublicAccess, watchPublicAccess, pageVisible, liveGens, supervisedBy, saToastState, saConfirmState, saConfirmSettle } from '../../lib/serverAdmin.svelte.js';
   import GlassButton from '../ios27/GlassButton.svelte';
@@ -37,7 +36,10 @@
 
   // —— 开关与导航栈（compact 才有栈：根列表 ↔ 子页）——
   let closing = $state(false);
-  let pushed = $state(false);     // 子页在场
+  // 从设置「服务器」分组的某一行直达某一页（sa.direct）：手机上开出来就是那一页，返回直接关掉控制台（人是从设置那一行来的）
+  const direct = sa.direct;
+  sa.direct = false;
+  let pushed = $state(direct && layout.compact);     // 子页在场
   let popping = $state(false);    // 子页正在滑出
   let rootY = $state(0);          // 根页滚动量（顶栏小标题 / 渐隐底）
   let subY = $state(0);
@@ -49,6 +51,7 @@
   function push(key) { sa.page = key; subY = 0; popping = false; pushed = true; }
   function pop() {
     if (!pushed || popping) return;
+    if (direct) { close(); return; }
     popping = true;
     setTimeout(() => { pushed = false; popping = false; }, 300);
   }
@@ -105,7 +108,7 @@
   };
   const svg = (k, w = 1.6) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round">${IC[k] || ''}</svg>`;
   // Claude 账号那一行用 Claude 真标（设置页 agent 行同款：品牌只用真标，不自绘）
-  const claudeMark = $derived(ovUrl(agentMark('claude', !light)));
+  const claudeMark = $derived(agentMark('claude', !light));
 
   // 各页远程管理时都能进；会把自己关在门外的按钮（停服务 / 停隧道 / 开机自启）在「服务控制」页里按 sa.remote 藏掉，
   // 服务端那头也会拒（routes/admin.mjs 的 R2）。

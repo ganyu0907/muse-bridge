@@ -16,6 +16,9 @@ import { z } from 'zod';
 import { kernel } from './state.mjs';
 
 export const CLAUDE_SLOT = 'claude.tools';
+// 插件工具 / 提示能声明给哪些 agent（spec.agents）。模型服务另有一张表（runtime/model-services.mjs MODEL_AGENTS）：
+// Antigravity 用不了插件提供的模型，但能经 bridge 的工具服务调插件工具（modules/agy 的工具中枢）；Codex 同理（modules/codex 的工具中枢）。
+export const TOOL_AGENTS = Object.freeze(['claude', 'dimensio', 'agy', 'codex']);
 
 // 内置 MCP 的键名（claude.mjs 与扩展中心连接器在用），插件 id 撞上就加前缀。
 const RESERVED = new Set(['snapshot', 'media', 'phone', 'phoneControl', 'browser', 'terminal', 'workspace', 'bridge', 'sessions',
@@ -105,6 +108,27 @@ export function audienceOk(who, turn) {
   return c.kind === 'admin' && !c.sandbox;
 }
 
+/** 这一轮里声明给某个非 Claude agent（dimensio / agy / codex）的插件工具与说明：{ tools: [{ owner, spec }], prompts: [文本] }。 */
+export function agentContributions(agent, turn) {
+  const out = { tools: [], prompts: [] };
+  if (!kernel.started) return out;
+  for (const { item, owner } of kernel.slot(CLAUDE_SLOT).entries()) {
+    try {
+      if (item.kind === 'tool' && Array.isArray(item.spec.agents) && item.spec.agents.includes(agent)) {
+        checkTool(item.spec);
+        if (!audienceOk(item.spec.who || 'host', turn)) continue;
+        if (typeof item.spec.when === 'function' && !item.spec.when(turn)) continue;
+        out.tools.push({ owner, spec: item.spec });
+      } else if (item.kind === 'prompt' && Array.isArray(item.agents) && item.agents.includes(agent)) {
+        if (!audienceOk(item.who, turn)) continue;
+        const t = typeof item.text === 'function' ? item.text(turn) : item.text;
+        if (t && String(t).trim()) out.prompts.push(String(t).trim());
+      }
+    } catch (e) { console.error('[plugins] ' + owner + ' 给 ' + agent + ' 的贡献出错（跳过）：', e?.message || e); }
+  }
+  return out;
+}
+
 export function checkTool(spec) {
   if (!spec || !TOOL_NAME.test(spec.name || '')) throw new Error('工具名只能用字母、数字、下划线、连字符（≤48 字）：' + (spec && spec.name));
   if (typeof spec.handler !== 'function') throw new Error('工具 ' + spec.name + ' 缺 handler(args, turn)');
@@ -113,11 +137,14 @@ const check = checkTool;
 
 // runTools：ctx.chat.run({ tools }) 带来的「只在这一轮可用」的工具 { owner, tools }——不看 who / when（插件自己发起的这一轮，
 // 沙箱身份也给），与该插件的常驻工具合进同一个 server（模型看到的都是 mcp__<插件 id>__<名字>），同名时这一轮的优先。
-export function pluginClaudeTurn(turn, runTools = null) {
+// 净室轮（运行模式 / ctx.chat.run({ clean })，runtime/claude-modes.mjs）：turn.pluginScope = 只认这个插件的贡献（钩子分发同样只问它），
+// 提示段一概不要（系统提示词整段由模式给）；resident:false = 它的常驻工具与 MCP 也不挂，只剩钩子和 runTools。
+export function pluginClaudeTurn(turn, runTools = null, { resident = true } = {}) {
   const empty = { mcpServers: {}, prompt: '', allowedTools: [], sig: [] };
   const extra = runTools && Array.isArray(runTools.tools) && runTools.tools.length ? runTools : null;
   if (!kernel.started && !extra) return empty;
-  const entries = kernel.started ? kernel.slot(CLAUDE_SLOT).entries() : [];
+  const scope = turn.pluginScope || null;
+  const entries = (kernel.started ? kernel.slot(CLAUDE_SLOT).entries() : []).filter(({ owner }) => !scope || owner === scope);
   if (!entries.length && !extra) return empty;
   const byOwner = new Map();   // 插件 id → { tools: [], mcp: {} }
   const prompts = [];
@@ -132,9 +159,10 @@ export function pluginClaudeTurn(turn, runTools = null) {
         hookEvents.get(item.event).push([owner, kernel.rawRecord(owner)?.rev || 0, String(item.matcher || '')]);
         continue;
       }
+      if (scope && (item.kind === 'prompt' || (!resident && (item.kind === 'tool' || item.kind === 'mcp')))) continue;
       if (item.kind === 'tool') {
         const spec = item.spec;
-        if (Array.isArray(spec.agents) && !spec.agents.includes('claude')) continue;   // 只给 dimensio 的工具
+        if (Array.isArray(spec.agents) && !spec.agents.includes('claude')) continue;   // 只给别的 agent 的工具
         check(spec);
         if (!audienceOk(spec.who || 'host', turn)) continue;
         if (typeof spec.when === 'function' && !spec.when(turn)) continue;
@@ -239,7 +267,8 @@ export function publicTurn(turn) {
 
 function entriesOf(kind, turn, extra) {
   if (!kernel.started) return [];
-  return kernel.slot(CLAUDE_SLOT).entries().filter(({ item }) => item.kind === kind && audienceOk(item.who, turn) && (!extra || extra(item)));
+  const scope = turn.pluginScope || null;   // 净室轮：只问模式所属插件（见 pluginClaudeTurn）
+  return kernel.slot(CLAUDE_SLOT).entries().filter(({ item, owner }) => item.kind === kind && (!scope || owner === scope) && audienceOk(item.who, turn) && (!extra || extra(item)));
 }
 
 // matcher：工具名，'A|B' 任一，结尾 * 前缀匹配（mcp__github__*），或正则
@@ -298,12 +327,35 @@ export function mergeHooks(base, extra) {
  * 审批策略（ctx.claude.permission）：permissions.mjs 在沙箱复检之后、无人值守放行与审批卡之前问。
  * 依次问各插件，第一个表态的说了算。回 null = 都没表态（照常走审批卡）；否则 SDK 的 { behavior, … }（多一个 by = 哪个插件）。
  */
+const permAgents = (item) => (Array.isArray(item.agents) && item.agents.length ? item.agents : ['claude']);
+
 export async function pluginPermission(turn, { tool, input, mode, agentID, signal }) {
-  const list = entriesOf('permission', turn);
+  const list = entriesOf('permission', turn, (it) => permAgents(it).includes('claude'));
   if (!list.length) return null;
   const pt = publicTurn(turn);
+  return decidePermission(list, pt, { tool, input, mode: mode || '', agentID: agentID || '', sessionId: turn.sessionId || null }, signal);
+}
+
+/**
+ * Antigravity 的审批（八期，能力名 claude.permission.agy）：agy 的 ACP 审批请求在自动放行（含完全放行）之前先问
+ * agents 含 'agy' 的审批策略（modules/agy/server/plugin-permission.mjs 接线）。turn = { kind:'chat', agent:'agy', ctx, cwd, sessionId, getGen }。
+ * 回值同 pluginPermission：null（都没表态）/ { behavior: 'allow' | 'deny' | 'ask', message?, by }。
+ * agy 单次工具调用有 180 秒硬上限：策略最长等 timeoutMs（缺省 30 秒），超时当没表态。
+ */
+export async function agyPluginPermission(turn, { tool, input, title = '', signal, timeoutMs = 30_000 } = {}) {
+  const list = entriesOf('permission', turn, (it) => permAgents(it).includes('agy'));
+  if (!list.length) return null;
+  const pt = { ...publicTurn(turn), agent: 'agy', cwd: turn.cwd || '' };
+  const cap = Math.max(1000, Math.min(Number(timeoutMs) || 30_000, 60_000));
+  return decidePermission(list.map((x) => ({ ...x, item: { ...x.item, timeout: Math.min(x.item.timeout || cap, cap) } })), pt,
+    { tool, input, title: String(title || ''), mode: '', agentID: '', sessionId: turn.sessionId || null, agent: 'agy' }, signal);
+}
+
+/** 依次问各插件，第一个表态的说了算。 */
+async function decidePermission(list, pt, view, signal) {
+  const { input } = view;
   for (const { item, owner } of list) {
-    const r = await guarded(owner, '审批策略', () => item.fn({ tool, input, mode: mode || '', agentID: agentID || '', sessionId: turn.sessionId || null }, pt),
+    const r = await guarded(owner, '审批策略', () => item.fn(view, pt),
       msOf(item.timeout, 10 * 60_000, 30 * 60_000), signal);
     if (r === 'allow' || r?.allow === true || r?.behavior === 'allow') {
       const ui = r && typeof r === 'object' && r.input && typeof r.input === 'object' ? r.input : input;
@@ -313,13 +365,21 @@ export async function pluginPermission(turn, { tool, input, mode, agentID, signa
       const msg = (r && typeof r === 'object' && (r.message || r.reason)) || `插件「${owner}」的审批策略拒绝了这次调用`;
       return { behavior: 'deny', message: String(msg).slice(0, 2000), by: owner };
     }
+    // 一定要用户本人批（七期之后，能力名 claude.permission.ask）：交互轮照常弹审批卡——绕过权限、bridge 自家工具的免审批都不越过它；
+    // 无人值守的轮没人能批，按拒绝处理（调用方见 headless-turn.mjs）
+    if (r === 'ask' || r?.ask === true || r?.behavior === 'ask') {
+      const msg = (r && typeof r === 'object' && (r.message || r.reason)) || '';
+      return { behavior: 'ask', message: String(msg).slice(0, 2000), by: owner };
+    }
   }
   return null;
 }
 
 /**
  * 消息改写（ctx.claude.input）：发给 Claude 之前依次过各插件。回 { message, attachments, changed }（界面上显示的仍是用户原话）。
- * 插件回 { message?, prepend?, append?, attachments?: [绝对路径]（追加） }。
+ * 插件回 { message?, prepend?, append?, attachments?: [绝对路径]（追加）, hint? }。
+ * hint（八期，能力名 claude.input.hint）：只给模型看的一段旁注——包进 <session-hint> 放在消息最前面；
+ * 界面气泡不显示、不进会话标题与搜索（同会话间消息的提示）。别的 agent 发来的那一轮说明「这不是用户本人」就用它。
  */
 export async function pluginInput(turn, { message, attachments }) {
   const list = entriesOf('input', turn);
@@ -328,14 +388,20 @@ export async function pluginInput(turn, { message, attachments }) {
   if (!list.length) return { message: msg, attachments: atts, changed: false };
   const pt = publicTurn(turn);
   let changed = false;
+  const hints = [];
   for (const { item, owner } of list) {
     const r = await guarded(owner, '消息改写', () => item.fn({ message: msg, attachments: atts.slice() }, pt), msOf(item.timeout, 20_000, 120_000));
     if (!r || typeof r !== 'object') continue;
+    // 旁注里的尖括号换掉：插件写的字不能拼出 bridge 自己的信封
+    if (typeof r.hint === 'string' && r.hint.trim()) hints.push(r.hint.trim().slice(0, 2000).replace(/</g, '‹').replace(/>/g, '›'));
     if (typeof r.message === 'string') { msg = r.message; changed = true; }
     if (typeof r.prepend === 'string' && r.prepend) { msg = r.prepend + '\n\n' + msg; changed = true; }
     if (typeof r.append === 'string' && r.append) { msg = msg + '\n\n' + r.append; changed = true; }
     if (Array.isArray(r.attachments)) for (const a of r.attachments) if (typeof a === 'string' && a && !atts.includes(a)) { atts.push(a); changed = true; }
+    // 拿掉附件（比如插件已把文本附件的内容展开进了消息，不想再让模型看到「请用 Read 读取」）
+    if (Array.isArray(r.dropAttachments)) for (const a of r.dropAttachments) { const i = atts.indexOf(a); if (i >= 0) { atts.splice(i, 1); changed = true; } }
   }
+  if (hints.length) { msg = '<session-hint>' + hints.join('\n') + '</session-hint>\n\n' + msg; changed = true; }
   return { message: msg, attachments: atts, changed };
 }
 

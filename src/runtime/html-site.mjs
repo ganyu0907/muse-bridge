@@ -33,21 +33,92 @@ export const HTML_SITE_SANDBOX = 'allow-scripts allow-popups allow-popups-to-esc
 const fold = (p) => (process.platform === 'win32' ? String(p).toLowerCase() : String(p));
 export const isHtmlFile = (file) => /\.html?$/i.test(String(file || ''));
 
-// HTML 里相对引用最深往上爬几层（../../x → 2）。只读头 2MB：再大的单文件页基本是内联资源。
-function parentDepth(file) {
+// —— 挂载根要往上放宽几层：把页面的依赖认全 ——
+// 只看 HTML 属性不够：脚本里拼出来的地址（fetch('../data.json')、img.src = '../a.png'、new Audio('../sfx/x.mp3')）、
+// 外链样式表里的 url(../font.woff) 都会落到挂载外，症状就是「页面开了，图裂 / 没声音 / 字体回落」。
+// 做法：HTML 全文里出现在引号 / 括号 / 等号 / srcset 逗号之后的 ../ 都算（属性、内联样式、内联脚本一网打尽）；
+// 再顺着本地的 <script src> / <link href> 把 js、css 读进来——css 里的 url() / @import 按样式表自己的位置解析，
+// js 里的字符串既可能按文档解析（普通脚本）也可能按文件自己解析（模块 import），两种都算、取大。
+// 每个文件只读头 2MB、最多跟 24 个，放宽最多 8 层，且始终不越过调用方给的授权根（mountHtmlSite 里夹）。
+const SCAN_BYTES = 2 * 1024 * 1024;
+const MAX_LINKED = 24;
+const MAX_UP = 8;
+const UP_RE = /(?:["'`(=]|,\s*)\s*((?:\.\.\/)+)/g;
+const LINK_RE = /<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+
+function readHead(file) {
   let fd = null;
   try {
     fd = openSync(file, 'r');
-    const buf = Buffer.alloc(Math.min(statSync(file).size, 2 * 1024 * 1024));
+    const buf = Buffer.alloc(Math.min(statSync(file).size, SCAN_BYTES));
     readSync(fd, buf, 0, buf.length, 0);
-    const text = buf.toString('utf8');
-    let max = 0;
-    const re = /(?:\b(?:src|href|poster|data)\s*=\s*["']?|url\(\s*["']?|\bimport\s*\(?\s*["'])((?:\.\.\/)+)/gi;
-    let m;
-    while ((m = re.exec(text))) max = Math.max(max, m[1].length / 3);
-    return Math.min(max, 8);
-  } catch { return 0; } finally { if (fd != null) try { closeSync(fd); } catch {} }
+    return buf.toString('utf8');
+  } catch { return ''; } finally { if (fd != null) try { closeSync(fd); } catch {} }
 }
+
+function maxUps(text) {
+  let max = 0;
+  for (const m of text.matchAll(UP_RE)) max = Math.max(max, m[1].length / 3);
+  return max;
+}
+
+// 从 dir 往上爬几层才能把 target 包进来（target 在 dir 之下 → 0）
+function upsTo(dir, target) {
+  let n = 0;
+  for (const seg of path.relative(dir, target).split(path.sep)) { if (seg === '..') n++; else break; }
+  return n;
+}
+
+// 页面引用的本地 js / css（相对地址；外链、协议相对、站点根路径、data: 都跳过）
+function linkedFiles(html, dir) {
+  const out = [];
+  for (const m of html.matchAll(LINK_RE)) {
+    let ref = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+    if (!ref || /^(?:[a-z][\w+.-]*:|\/|#)/i.test(ref)) continue;
+    ref = ref.replace(/[?#].*$/, '');
+    if (!/\.(?:m?js|css)$/i.test(ref)) continue;
+    try { ref = decodeURIComponent(ref); } catch {}
+    out.push(path.resolve(dir, ...ref.split('/')));
+  }
+  return out;
+}
+
+function parentDepth(file, bound) {
+  const dir = path.dirname(file);
+  const html = readHead(file);
+  let need = maxUps(html);
+  const seen = new Set();
+  for (const dep of linkedFiles(html, dir)) {
+    if (seen.size >= MAX_LINKED) break;
+    if (seen.has(dep) || (bound && !withinRoot(bound, dep))) continue;
+    seen.add(dep);
+    const k = maxUps(readHead(dep));
+    if (!k) continue;
+    const fromSelf = upsTo(dir, path.resolve(path.dirname(dep), ...Array(k).fill('..')));
+    need = Math.max(need, fromSelf, /\.css$/i.test(dep) ? 0 : k);
+  }
+  return Math.min(need, MAX_UP);
+}
+
+// 挂载里的文件类型：在全站 MIME 表之外补上网页常用、但下载接口用不到的几类。响应带 nosniff，类型不对时
+// wasm 的 instantiateStreaming、<track> 字幕直接失败（WebGL / 模拟器类页面因此黑屏），字体也会被部分浏览器拒收。
+const SITE_MIME = {
+  wasm: 'application/wasm',
+  vtt: 'text/vtt; charset=utf-8',
+  woff: 'font/woff',
+  woff2: 'font/woff2',
+  ttf: 'font/ttf',
+  otf: 'font/otf',
+  glb: 'model/gltf-binary',
+  gltf: 'model/gltf+json',
+  webmanifest: 'application/manifest+json',
+  map: 'application/json; charset=utf-8',
+  jsonl: 'application/x-ndjson; charset=utf-8',
+  glsl: 'text/plain; charset=utf-8',
+  frag: 'text/plain; charset=utf-8',
+  vert: 'text/plain; charset=utf-8',
+};
+const siteMime = (file) => SITE_MIME[path.extname(file).slice(1).toLowerCase()] || mimeType(file);
 
 function sweep(now = Date.now()) {
   for (const [id, m] of mounts) if (m.exp <= now) { mounts.delete(id); byRoot.delete(fold(m.root)); }
@@ -63,7 +134,7 @@ export function mountHtmlSite(file, bounds = []) {
   const abs = path.resolve(file);
   let root = path.dirname(abs);
   const bound = bounds.filter(Boolean).map((b) => path.resolve(b)).find((b) => withinRoot(b, abs));
-  for (let up = parentDepth(abs); up > 0; up--) {
+  for (let up = parentDepth(abs, bound); up > 0; up--) {
     const parent = path.dirname(root);
     if (parent === root || (bound && !withinRoot(bound, parent))) break;
     root = parent;
@@ -91,10 +162,16 @@ export function respondHtmlSite(res, file, bounds) {
 export const STORAGE_SHIM = '<script>(function(){function m(){var d=Object.create(null);return{getItem:function(k){k=String(k);return k in d?d[k]:null},setItem:function(k,v){d[String(k)]=String(v)},removeItem:function(k){delete d[String(k)]},clear:function(){for(var k in d)delete d[k]},key:function(i){var a=Object.keys(d);return i<a.length?a[i]:null},get length(){return Object.keys(d).length}}}["localStorage","sessionStorage"].forEach(function(n){try{window[n].length}catch(e){try{Object.defineProperty(window,n,{value:m(),configurable:true})}catch(_){}}});try{document.cookie}catch(e){var c="";try{Object.defineProperty(document,"cookie",{get:function(){return c},set:function(){},configurable:true})}catch(_){}}})();</script>';
 
 // 滚动条垫片：预览页是跨源沙箱 iframe，bridge 自己的全站滚动条样式管不到里面——没写滚动条样式的暗色页
-// 会露出 Windows 原生的粗白条（带箭头、白轨道）。注入 Edge（Win11 Fluent 浮层）同款：平时隐身，滚动或鼠标移到
-// 滚条上才浮出 4px 中灰细线（明暗底都看得清；页面根元素的文字色不可靠，故不用 currentColor），停下 1 秒隐身。
+// 会露出 Windows 原生的粗白条（带箭头、白轨道）。注入与 bridge 全站同一规格（web/src/app.css）：平时隐身，滚动或鼠标
+// 移到滚条上才浮出 4px 小圆角中灰细线（槽 8px，明暗底都看得清；页面根元素的文字色不可靠，故不用 currentColor），停下 1 秒隐身。
 // 插在页面样式之前：页面自己写了 ::-webkit-scrollbar / scrollbar-color 的照它的来。与前端 HtmlView 的 SB_SHIM 同一段。
-export const SCROLLBAR_SHIM = "<style>@media (pointer:fine){::-webkit-scrollbar{width:12px;height:12px;background:transparent}::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}::-webkit-scrollbar-button{display:none}body::-webkit-scrollbar-track,body::-webkit-scrollbar-corner{background:var(--bsb-bg,transparent)}::-webkit-scrollbar-thumb{background-color:transparent;background-clip:padding-box;border:solid transparent;border-width:0 3px 0 5px;border-radius:999px;min-height:40px}::-webkit-scrollbar-thumb:horizontal{border-width:5px 0 3px 0;min-width:40px}[data-bsb]::-webkit-scrollbar-thumb{background-color:rgba(140,140,140,.72)}::-webkit-scrollbar-thumb:hover{border-width:0 2px;background-color:rgba(140,140,140,.9)}::-webkit-scrollbar-thumb:horizontal:hover{border-width:2px 0}}</style><script>(function(){if(!window.matchMedia||!matchMedia('(pointer: fine)').matches)return;var D=document,R=D.documentElement,T=new WeakMap(),H=null;function s(e){if(!e.hasAttribute('data-bsb'))e.setAttribute('data-bsb','');clearTimeout(T.get(e))}function l(e){clearTimeout(T.get(e));T.set(e,setTimeout(function(){if(e!==H)e.removeAttribute('data-bsb')},1000))}function o(c){return c&&c!=='transparent'&&!/^rgba\\(.*,\\s*0\\)$/.test(c)}function g(){var c=getComputedStyle(R).backgroundColor;if(!o(c)&&D.body)c=getComputedStyle(D.body).backgroundColor;if(!o(c)&&D.elementsFromPoint){var a=D.elementsFromPoint(R.clientWidth-2,innerHeight/2);for(var i=0;i<a.length&&!o(c);i++)c=getComputedStyle(a[i]).backgroundColor}if(!o(c))c='#fff';if(R.style.getPropertyValue('--bsb-bg')!==c)R.style.setProperty('--bsb-bg',c)}function q(){g();setTimeout(g,450)}D.addEventListener('DOMContentLoaded',function(){q();try{var m=new MutationObserver(q),f={attributes:true,attributeFilter:['class','style','data-theme']};m.observe(R,f);m.observe(D.body,f)}catch(_){}});addEventListener('load',q);D.addEventListener('scroll',function(v){var e=v.target===D?(D.body||R):v.target;if(!(e instanceof Element))return;s(e);if(e!==H)l(e)},{capture:true,passive:true});D.addEventListener('mousemove',function(v){var e=v.target,n=null;if(e instanceof Element){if((e===R||e===D.body)&&((v.clientX>=R.clientWidth&&innerWidth>R.clientWidth+1)||(v.clientY>=R.clientHeight&&innerHeight>R.clientHeight+1)))n=D.body||R;else if(e!==R&&((v.offsetX>=e.clientWidth&&e.offsetWidth>e.clientWidth+1&&e.scrollHeight>e.clientHeight)||(v.offsetY>=e.clientHeight&&e.offsetHeight>e.clientHeight+1&&e.scrollWidth>e.clientWidth)))n=e}if(n===H)return;if(H)l(H);H=n;if(H)s(H)},{passive:true})})();</script>";
+export const SCROLLBAR_SHIM = "<style>@media (pointer:fine){::-webkit-scrollbar{width:8px;height:8px;background:transparent}::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}::-webkit-scrollbar-button{display:none}body::-webkit-scrollbar-track,body::-webkit-scrollbar-corner{background:var(--bsb-bg,transparent)}::-webkit-scrollbar-thumb{background-color:transparent;background-clip:padding-box;border:solid transparent;border-width:0 2px;border-radius:3.5px/1.5px;min-height:32px}::-webkit-scrollbar-thumb:horizontal{border-width:2px 0;border-radius:1.5px/3.5px;min-width:32px}[data-bsb]::-webkit-scrollbar-thumb{background-color:rgba(140,140,140,.72)}::-webkit-scrollbar-thumb:hover{border-width:0 1px;border-radius:2.5px/1.5px;background-color:rgba(140,140,140,.9)}::-webkit-scrollbar-thumb:horizontal:hover{border-width:1px 0;border-radius:1.5px/2.5px}}</style><script>(function(){if(!window.matchMedia||!matchMedia('(pointer: fine)').matches)return;var D=document,R=D.documentElement,T=new WeakMap(),H=null;function s(e){if(!e.hasAttribute('data-bsb'))e.setAttribute('data-bsb','');clearTimeout(T.get(e))}function l(e){clearTimeout(T.get(e));T.set(e,setTimeout(function(){if(e!==H)e.removeAttribute('data-bsb')},1000))}function o(c){return c&&c!=='transparent'&&!/^rgba\\(.*,\\s*0\\)$/.test(c)}function g(){var c=getComputedStyle(R).backgroundColor;if(!o(c)&&D.body)c=getComputedStyle(D.body).backgroundColor;if(!o(c)&&D.elementsFromPoint){var a=D.elementsFromPoint(R.clientWidth-2,innerHeight/2);for(var i=0;i<a.length&&!o(c);i++)c=getComputedStyle(a[i]).backgroundColor}if(!o(c))c='#fff';if(R.style.getPropertyValue('--bsb-bg')!==c)R.style.setProperty('--bsb-bg',c)}function q(){g();setTimeout(g,450)}D.addEventListener('DOMContentLoaded',function(){q();try{var m=new MutationObserver(q),f={attributes:true,attributeFilter:['class','style','data-theme']};m.observe(R,f);m.observe(D.body,f)}catch(_){}});addEventListener('load',q);D.addEventListener('scroll',function(v){var e=v.target===D?(D.body||R):v.target;if(!(e instanceof Element))return;s(e);if(e!==H)l(e)},{capture:true,passive:true});D.addEventListener('mousemove',function(v){var e=v.target,n=null;if(e instanceof Element){if((e===R||e===D.body)&&((v.clientX>=R.clientWidth&&innerWidth>R.clientWidth+1)||(v.clientY>=R.clientHeight&&innerHeight>R.clientHeight+1)))n=D.body||R;else if(e!==R&&((v.offsetX>=e.clientWidth&&e.offsetWidth>e.clientWidth+1&&e.scrollHeight>e.clientHeight)||(v.offsetY>=e.clientHeight&&e.offsetHeight>e.clientHeight+1&&e.scrollWidth>e.clientWidth)))n=e}if(n===H)return;if(H)l(H);H=n;if(H)s(H)},{passive:true})})();</script>";
+
+// 键盘中继：沙箱页拿到焦点后键盘事件落在 iframe 文档里、冒不到 bridge——Esc 关不掉查看器。页面没自己处理掉的 Esc
+// （冒泡到 window 且没 preventDefault、不在输入法组字中）postMessage 告诉父页；加载即报到一次（ready），
+// 父页（HtmlView）收到 ready 才把焦点交给页面。只用 postMessage，不需要 allow-same-origin，CSP sandbox 下照常跑。
+// 与前端 HtmlView 的 KEY_SHIM 同一段（srcdoc 回落路径用），html-site.test.mjs 逐字节比对。
+export const KEY_SHIM = '<script>(function(){try{parent.postMessage({__bridgeHv:"ready"},"*")}catch(_){}addEventListener("keydown",function(e){if(e.key==="Escape"&&!e.defaultPrevented&&!e.isComposing){try{parent.postMessage({__bridgeHv:"esc"},"*")}catch(_){}}})})();</script>';
 
 // 垫片要在页面任何脚本之前跑，又不能插到 <!doctype> 前面（会掉进怪异模式）：
 // 优先 <meta charset> 之后（浏览器只在前 1024 字节里找它，垫片不能把它挤出去）→ <head> 之后
@@ -103,7 +180,7 @@ function injectShim(buf) {
   const head = buf.toString('latin1', 0, Math.min(buf.length, 64 * 1024));
   const m = /<meta\b[^>]*charset[^>]*>/i.exec(head.slice(0, 1024)) || /<head\b[^>]*>/i.exec(head) || /<html\b[^>]*>/i.exec(head) || /<!doctype[^>]*>/i.exec(head);
   const at = m ? m.index + m[0].length : (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf ? 3 : 0);
-  return Buffer.concat([buf.subarray(0, at), Buffer.from(STORAGE_SHIM + SCROLLBAR_SHIM), buf.subarray(at)]);
+  return Buffer.concat([buf.subarray(0, at), Buffer.from(STORAGE_SHIM + SCROLLBAR_SHIM + KEY_SHIM), buf.subarray(at)]);
 }
 
 function fail(res, status, msg) {
@@ -149,7 +226,7 @@ function serve(req, res, url) {
     return;
   }
   try {
-    streamFile(req, res, file, { stat: st, contentType: mimeType(file), cacheControl: 'private, no-cache', headers });
+    streamFile(req, res, file, { stat: st, contentType: siteMime(file), cacheControl: 'private, no-cache', headers });
   } catch { if (!res.headersSent) fail(res, 404, 'not found'); }
 }
 

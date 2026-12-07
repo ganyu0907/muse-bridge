@@ -1,7 +1,9 @@
 import type { Tool, ToolContext, ToolRunResult } from "./types.ts";
-import { ok, fail } from "./types.ts";
-import { existingSharedBrowser, claimBrowser, noBrowserMessage } from "../cdp.ts";
+import { ok, fail, lenientVerify, verifyIgnored } from "./types.ts";
+import { existingBrowser, noBrowserMessage } from "../cdp.ts";
 import { browserAvailable } from "../headless.ts";
+import { sharedBrowser } from "../bridge-runtime.ts";
+import { sharedNetwork } from "./browser/shared.ts";
 
 // Network: audit the Browser page's actual HTTP traffic — every request the
 // page made (XHR/fetch/documents/assets), with status/size/failure, and full
@@ -63,15 +65,18 @@ export const networkTool: Tool = {
     },
   },
   async run(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolRunResult> {
-    const denied = claimBrowser(ctx.ownerId ?? "");
-    if (denied) return fail("network", denied);
-    const page = existingSharedBrowser();
+    if (sharedBrowser()) return sharedNetwork(args, ctx); // 嵌在 bridge 里：bridge 共享浏览器录下的请求，证据在本地按带回的列表判
+    const page = existingBrowser(ctx.ownerId ?? ""); // 这个会话自己的浏览器（cdp.ts getBrowser）
     if (!page) return fail("network", noBrowserMessage());
     const action = String(args.action ?? "list").trim() || "list";
 
     if (action === "list") {
       let entries = page.networkEntries();
       const filter = typeof args.filter === "string" ? args.filter.trim() : "";
+      // 档案放松了写法契约（verifyContract=lenient）：缺 filter / expectedStatus 的 verify 不打回，当普通列表交回、不记证据
+      if (args.verify === true && (!filter || !Number.isInteger(Number(args.expectedStatus))) && lenientVerify(ctx)) {
+        return verifyIgnored(await networkTool.run({ ...args, verify: false }, ctx), "verification needs both filter and an integer expectedStatus");
+      }
       if (filter) entries = entries.filter((e) => e.url.includes(filter));
       const n = Math.max(1, Math.min(400, Number(args.lines ?? 60)));
       const total = entries.length;

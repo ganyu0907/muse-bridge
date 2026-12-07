@@ -33,8 +33,9 @@ export default {
   '返回主页': 'Back to Home',
 
   // —— Claude 页顶栏 ——
-  // Claude 页顶栏菜单钮（官方 Open / Close sidebar，与 claude-chat 的「关闭侧栏」同值）；plain「收起侧栏」与 dimensio 侧栏同为 Collapse sidebar
+  // Claude 页侧栏开关（官方 Open / Close sidebar，与 claude-chat 的「关闭侧栏」同值）；plain「收起侧栏」与 dimensio 侧栏同为 Collapse sidebar
   'claude::收起侧栏': 'Close sidebar',
+  'claude::展开侧栏': 'Open sidebar',
   '收起侧栏': 'Collapse sidebar',
   '菜单': 'Menu',
   '切换明暗主题': 'Toggle light/dark theme',
@@ -62,8 +63,8 @@ export default {
   '设置 · Ctrl+K 搜索': 'Settings · Search (Ctrl+K)',
 
   // —— Ctrl+K 命令面板（keys = 英文搜索关键词）——
-  '打开 Claude': 'Open Claude',
-  '打开 ChatGPT': 'Open ChatGPT',
+  '打开 Claude Code': 'Open Claude Code',
+  '打开 Codex': 'Open Codex',
   '打开 dimensio': 'Open dimensio',
   '打开 Vertex': 'Open Vertex',
   '打开工作空间': 'Open Workspace',
@@ -99,10 +100,10 @@ export default {
   '下载失败：{reason}': 'Couldn’t download: {reason}',
   '写入失败': 'Couldn’t write the file',
   // —— 主页明暗（iOS 没有流光动态壁纸）——
-  '暗色主页需要先在设置 · 壁纸里选一张图片': 'To use the dark home screen, pick an image in Settings · Wallpaper first',
   '通知 语言 自启': 'notifications language startup',
   '设置 · 外观': 'Settings · Appearance',
   '明暗 深色 浅色 动画': 'appearance dark light animation',
-  '设置 · Claude': 'Settings · Claude',
+  '明暗 深色 浅色 动画 壁纸 空间 景深 上传 flux 流体': 'appearance dark light animation wallpaper spatial depth upload flux',
+  '设置 · Claude Code': 'Settings · Claude Code',
   '号池 账号 切号 用量 输入建议 思考动画': 'account pool switch usage suggestions thinking animation',
 };

@@ -1,7 +1,10 @@
 // dimensio 英文界面文案 · hx-lib-shell：工具动词、厂商与问候、档位胶囊、停靠卡提示、通知、分屏、斜杠命令、任务状态、
-// 设备名、本机 AI、附件、复制、会话引用、应用壳（App / Hero / ChatPane / DragLayer / ProjectDialog / Sheet）
+// 设备名、附件、复制、会话引用、应用壳（App / Hero / ChatPane / DragLayer / ProjectDialog / Sheet）
 //（键 = 中文原文，见 lib/i18n.ts）
 export default {
+  // ── components/brand/ThemeMark.svelte：点标志切明暗 ──
+  "切换到浅色": "Switch to light",
+  "切换到深色": "Switch to dark",
   // ── lib/icons.ts：工具动词（活动行、工具行共用）──
   "执行命令": "Run command",
   "读取文件": "Read file",
@@ -34,8 +37,6 @@ export default {
   "智谱 · Z.ai": "Zhipu · Z.ai",
   "月之暗面": "Moonshot AI",
   "小米 · Xiaomi": "Xiaomi",
-  "dimensio::本机": "Local",
-  "llama.cpp · 离线": "llama.cpp · Offline",
   "夜深了": "Up late?",
   "早上好": "Good morning",
   "中午好": "Good afternoon",
@@ -123,10 +124,8 @@ export default {
   "在电脑上": "on your computer",
   "在{label}上": "on {label}",
 
-  // ── lib/localai.svelte.ts：本机 AI 状态 ──
-  "状态不可用": "Status unavailable",
+  // ── 共用的状态词 ──
   "加载中": "Loading…",
-  "未运行": "Not running",
 
   // ── lib/attach.svelte.ts：粘贴 / 拖入附件 ──
   "文件过多，只取前 {n} 个": "Too many files. Only the first {n} were added.",
@@ -158,6 +157,7 @@ export default {
   "App 版本过旧，服务端已不再支持，请更新到最新版": "This app version is no longer supported by the server. Update to the latest version.",
   "服务端版本较旧，部分功能可能用不了，请更新服务端": "The server is out of date, so some features may not work. Update the server.",
   "先在设置里填 {name} 的 API Key": "Add your {name} API key in Settings first",
+  "先在模型中心添加 {name} 的服务": "Add a {name} provider in Model Hub first",
 
   // ── components/shell/ChatPane.svelte：分屏每一格的读屏名 ──
   "第 {n} 格：{title}": "Pane {n}: {title}",

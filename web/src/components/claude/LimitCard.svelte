@@ -9,7 +9,8 @@
   import { session } from '../../lib/state.svelte.js';
   import { limitResume, fetchLimitResume, setLimitAutoContinue } from '../../lib/chat.svelte.js';
   import { t, tc, isEn, locale } from '../../lib/i18n.js';
-  import { ovData } from '../../lib/overlay.svelte.js';
+  import { GLYPHS } from '../../visuals/data.js';
+  import { copyText as copyToClipboard } from '../../lib/clipboard.js';
 
   let { m, last = false, sid = '', onRetry } = $props();
 
@@ -69,23 +70,17 @@
   let open = $state(false);
   let copied = $state(false);
   async function copy() {
-    try { await navigator.clipboard.writeText(details); copied = true; setTimeout(() => { copied = false; }, 1400); } catch {}
+    if (await copyToClipboard(details)) { copied = true; setTimeout(() => { copied = false; }, 1400); }
   }
 
-  // 用量仪表图标：公开版用 Lucide 的 gauge（ISC，描边）；维护者的私有 overlay 在清单 data.glyphs.usageGauge 里带了
-  // 原版字形（{ viewBox, transform?, d }，填充轮廓）时换成原版。
-  const ovGauge = $derived.by(() => {
-    const g = ovData('glyphs')?.usageGauge;
-    return g && typeof g.d === 'string' && typeof g.viewBox === 'string' ? g : null;
-  });
+  // 用量仪表图标：原版字形（visuals/data.js 的 GLYPHS.usageGauge：{ viewBox, transform?, d }，填充轮廓）
+  const ovGauge = GLYPHS.usageGauge;
 </script>
 
 <div class="lc sel-text" data-limit={lim.type || 'unknown'}>
   <div class="lc-head">
     {#if ovGauge}
       <svg class="lc-ic" viewBox={ovGauge.viewBox} aria-hidden="true"><path transform={ovGauge.transform || undefined} d={ovGauge.d} /></svg>
-    {:else}
-      <svg class="lc-ic lc-ic-line" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 14 4-4" /><path d="M3.34 19a10 10 0 1 1 17.32 0" /></svg>
     {/if}
     <span class="lc-title">{headline}</span>
   </div>
@@ -127,7 +122,6 @@
     margin: 6px 0; font-size: 14px; line-height: 20px; color: var(--text); overflow-wrap: anywhere; }
   .lc-head { display: flex; align-items: center; gap: 8px; padding: 9px 12px; background: color-mix(in srgb, var(--text) 5%, transparent); }
   .lc-ic { flex: none; width: 16px; height: 16px; fill: var(--crit); }
-  .lc-ic-line { fill: none; stroke: var(--crit); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .lc-title { min-width: 0; flex: 1; color: var(--text); }
   .lc-body { display: flex; flex-direction: column; gap: 10px; padding: 12px 12px 8px; }
   .lc-body:last-child { padding-bottom: 12px; }
@@ -142,7 +136,8 @@
   .lc-box svg { width: 12px; height: 12px; fill: none; stroke: var(--bg); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; opacity: 0; transition: opacity 80ms ease-out; }
   .lc-opt input:checked + .lc-box { background: var(--text); box-shadow: inset 0 0 0 1px var(--text); }
   .lc-opt input:checked + .lc-box svg { opacity: 1; }
-  .lc-opt input:focus-visible + .lc-box { outline: 2px solid color-mix(in srgb, var(--text) 40%, transparent); outline-offset: 2px; }
+  /* 真正得焦点的是视觉上藏起来的 input，环只能画在旁边的方框上；样式照抄全站那条（app.css :focus-visible） */
+  .lc-opt input:focus-visible + .lc-box { outline: 2px solid var(--coral); outline-offset: 2px; }
   .lc-optl { font-size: 13px; line-height: 18px; color: var(--serif); }
   @media (hover: hover) { .lc-opt:hover .lc-box { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 55%, transparent); } }
 
