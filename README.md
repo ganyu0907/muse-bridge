@@ -8,6 +8,17 @@ Muse does the whole deployment for you. Send it one message and it downloads the
 
 ![dimensio answering a live question with Xiaomi MiMo's own web search, sources included](docs/images/dimensio-web-search.png)
 
+## Fork hardening
+
+This fork keeps four hardening additions on top of upstream (all under `deploy/muse/`; no web or server code touched), to survive the host's irregular restarts and tunnel flaps:
+
+- **Dual-tunnel redundancy**: two Cloudflare tunnel connectors on region1 / region2; the second starts 60 seconds later. If one drops, the other keeps serving. Minutes with both down are almost nonexistent in the ledger.
+- **Sentinel**: checks every 10 seconds, acts only after 3 consecutive failures, at most 3 restarts per component per hour, with a 120-second boot grace. Connector health is read from the fixed metrics ports (20241 / 20242) `/ready` endpoints, never by hunting ports by process id.
+- **Probe**: samples local health, bridge, tunnels, connectors and relays every minute into the uptime log (`uptime-v2.csv`, 12 columns).
+- **Recorder**: an event ledger recording every boot and resume, kept for 90 days.
+
+The deployment additionally keeps two machine-local hardening pieces that are not in this repo: journal archiving and project snapshots.
+
 ## Highlights
 
 - **Deploy with one message.** Paste the prompt below into Muse and it handles the rest, in about 5–10 minutes.
