@@ -37,6 +37,11 @@ let probing: Promise<boolean> | null = null;
 export interface ApiOverride {
   base: () => string;                    // 每次请求时求值（吃到宿主的路由自愈）
   headers: () => Record<string, string>; // 宿主鉴权（Bearer 等）
+  // <img>/<video>/下载直链用的基址：宿主局域网直连时 fetch 走 LAN 是通的，媒体元素经 LAN 却可能整批失败
+  //（手机 WebView 截图卡裂图，11-07）。宿主按实测决定媒体走不走 LAN；没给就同 base。
+  mediaBase?: () => string;
+  // 媒体加载失败时问宿主要备用地址（LAN → 隧道）；返回原值 = 没有备用线路。
+  mediaFallback?: (url: string) => string;
 }
 let override: ApiOverride | null = null;
 export function configureApi(o: ApiOverride | null) {
@@ -161,7 +166,20 @@ export function artifactUrl(sessionId: string, path: string, download = false): 
   const query = new URLSearchParams({ path });
   if (download) query.set("dl", "1");
   setResourceToken(query);
-  return `${apiBase()}/api/sessions/${encodeURIComponent(sessionId)}/artifact?${query}`;
+  return `${mediaApiBase()}/api/sessions/${encodeURIComponent(sessionId)}/artifact?${query}`;
+}
+
+// 浏览器直连资源（<img>/下载）的基址：嵌入时听宿主的媒体线路，否则同 apiBase。
+function mediaApiBase(): string {
+  return override?.mediaBase ? override.mediaBase() : apiBase();
+}
+// 媒体加载失败后的备用地址（宿主 LAN → 隧道）；没有备用线路返回原值。
+export function mediaFallbackUrl(url: string): string {
+  try {
+    return override?.mediaFallback ? override.mediaFallback(url) : url;
+  } catch {
+    return url;
+  }
 }
 
 // R12（二）：会话资产（截图等）的浏览器直连 URL——事件里只带资产 id，令牌同上镜像进查询串。
@@ -169,7 +187,7 @@ export function sessionAssetUrl(sessionId: string, asset: string): string {
   const query = new URLSearchParams();
   setResourceToken(query);
   const q = query.toString();
-  return `${apiBase()}/api/sessions/${encodeURIComponent(sessionId)}/assets/${encodeURIComponent(asset)}${q ? `?${q}` : ""}`;
+  return `${mediaApiBase()}/api/sessions/${encodeURIComponent(sessionId)}/assets/${encodeURIComponent(asset)}${q ? `?${q}` : ""}`;
 }
 
 // ── LAN 探活 / 学习（bridge 模式）────────────────────────────────────────────
@@ -313,169 +331,6 @@ const POST = (body?: unknown): RequestInit => ({
 export const getInfo = () => j("/api/info");
 export const getConfig = () => j("/api/config");
 export const patchConfig = (patch: Record<string, unknown>) => j("/api/config", POST(patch));
-
-// ── 自定义模型服务（「模型服务」面板的「＋」卡；能力位 custom-providers，识别接口另有能力位 custom-providers-v2）─────────────
-// 型号的能力形状和 bridge 的 Claude 外接一致（src/model-knowledge）：档位表 [{id, name, value}]、来源 api / table / probe / guess / default / user。
-export type CustomProtocol = "openai" | "anthropic" | "gemini";
-export type CustomAuthStyle = "bearer" | "x-api-key" | "goog" | "none";
-export interface CustomTier {
-  id: string;
-  name: string;
-  value: string | number | boolean | Record<string, unknown> | null;
-}
-export interface CustomModel {
-  id: string;
-  label: string;
-  enabled: boolean;
-  kind: "chat" | "other";
-  contextWindow: number;
-  maxOutput: number;
-  vision: boolean;
-  video: boolean;
-  audio: boolean;
-  thinking: "none" | "budget" | "adaptive" | "effort";
-  efforts: CustomTier[];
-  effortField: string;
-  effortDefault: string;
-  alwaysThinks: boolean;
-  source: Partial<Record<"contextWindow" | "maxOutput" | "vision" | "thinking", string>>;
-}
-// 自定义请求头的一行（单独起个类型名：设计守卫把「headers 后面直接跟对象字面量」认成给请求加自定义头）
-export type CustomHeaderRow = { name: string; value: string };
-export interface CustomConn {
-  id?: string;
-  name: string;
-  baseUrl: string;
-  protocol: CustomProtocol;
-  authStyle: CustomAuthStyle;
-  headers: CustomHeaderRow[];
-  maxTokensField: "max_tokens" | "max_completion_tokens";
-  promptCaching?: boolean; // 草稿不带 = 用户没动过开关，服务端按地址定（只有 api.anthropic.com 默认开）；存好的记录总有
-  replayReasoning: boolean;
-}
-export interface CustomProviderRecord extends CustomConn {
-  id: string;
-  models: CustomModel[];
-  defaultModel: string;
-  hasKey: boolean;
-  keyTail: string;
-  shared?: boolean; // 多用户 bridge 的管理员实例：已共享给成员
-}
-// 编辑器的草稿（还没保存；apiKey 不带 = 用已存的）
-export interface CustomDraft extends CustomConn {
-  apiKey?: string;
-  models?: CustomModel[];
-  defaultModel?: string;
-}
-export interface CustomDetectRow {
-  protocol: CustomProtocol;
-  baseUrl: string;
-  authStyle: CustomAuthStyle;
-  url: string;
-  status: number;
-  result: "ok" | "model" | "auth" | "missing" | "error" | "network";
-  message: string;
-  ms: number;
-}
-export interface CustomDetect {
-  model: string;
-  results: CustomDetectRow[];
-  current: CustomDetectRow | null;
-  suggest: { protocol: CustomProtocol; baseUrl: string; authStyle?: CustomAuthStyle; result: string } | null;
-  ok: boolean;
-}
-export interface CustomProbe {
-  model: string;
-  notes: string[];
-  error?: string;
-  kind?: "chat" | "other";
-  thinksByDefault?: boolean;
-  maxOutput?: number;
-  vision?: boolean;
-  effortIds?: string[];
-  tiers?: { id: string; ok: boolean; status: number; thinking: boolean | null; error: string }[];
-}
-export interface CustomTestResult {
-  ok: boolean;
-  status: number;
-  ms: number;
-  model: string;
-  reply?: string;
-  thinking?: boolean;
-  usage?: { input: number; output: number };
-  error?: string;
-}
-export interface CustomProviderForm {
-  name: string;
-  baseUrl: string;
-  apiKey?: string; // 编辑时留空 = 保持不变
-  model?: string; // 老表单：接口列不出模型时手填
-  shared?: boolean; // 共享给成员（只有多用户 bridge 的管理员实例认）
-  // v2 编辑器：完整记录
-  protocol?: CustomProtocol;
-  authStyle?: CustomAuthStyle;
-  headers?: CustomHeaderRow[];
-  maxTokensField?: "max_tokens" | "max_completion_tokens";
-  promptCaching?: boolean;
-  replayReasoning?: boolean;
-  models?: CustomModel[];
-  defaultModel?: string;
-}
-export type CustomProviderSaved = { ok: true; id: string; models: number; warning?: string; provider?: CustomProviderRecord };
-export const getCustomProvider = (id: string) => j<CustomProviderRecord>(`/api/custom-providers/${encodeURIComponent(id)}`);
-export const customModels = (draft: CustomDraft) => j<{ models: CustomModel[]; total: number; url: string }>("/api/custom-providers/models", POST({ draft }));
-export const customGuess = (ids: string[], protocol: CustomProtocol) => j<{ models: CustomModel[] }>("/api/custom-providers/guess", POST({ ids, protocol }));
-export const customDetect = (draft: CustomDraft) => j<CustomDetect>("/api/custom-providers/detect", POST({ draft }));
-export const customProbe = (draft: CustomDraft, model: CustomModel) => j<CustomProbe>("/api/custom-providers/probe", POST({ draft, model }));
-export const customTest = (draft: CustomDraft, model?: string) => j<CustomTestResult>("/api/custom-providers/test", POST({ draft, model }));
-export const addCustomProvider = (form: CustomProviderForm) => j<CustomProviderSaved>("/api/custom-providers", POST(form));
-export const updateCustomProvider = (id: string, form: CustomProviderForm) =>
-  j<CustomProviderSaved>(`/api/custom-providers/${encodeURIComponent(id)}`, POST(form));
-export const deleteCustomProvider = (id: string) => j<{ ok: true; config: any }>(`/api/custom-providers/${encodeURIComponent(id)}/delete`, POST());
-
-// ── 本机模型状态与启停（底栏「本机」状态面板）：qwen = llama.cpp 27B，strata = Strata 125B ──────
-export type LocalEngine = "qwen" | "strata";
-export const STRATA_MODEL = "strata-orca"; // 目录里 Strata 那个型号（server/localai.ts 同名常量）
-export const engineOfModel = (model: string | undefined): LocalEngine => (model === STRATA_MODEL ? "strata" : "qwen");
-export interface LocalAiStatus {
-  engine?: LocalEngine; // 旧后端没有（= qwen）
-  installed: boolean;
-  missing?: string[]; // 模型 / 打包 / 草稿层还缺的文件
-  process: boolean;
-  ready: boolean;
-  state: "off" | "starting" | "on";
-  pid?: number;
-  baseUrl: string;
-  settings?: LocalAiSettings | StrataSettings; // 旧后端没有
-  running?: { ctx: number; vision: boolean };
-}
-export type LocalKv = "q8_0" | "q8q4" | "q4_0";
-export interface LocalAiSettings {
-  ctx: number;
-  kv: LocalKv;
-  vision: boolean;
-  mtp: boolean;
-}
-export type StrataKv = "int8" | "k8v4" | "q4_0";
-export interface StrataSettings {
-  ctx: number;
-  kv: StrataKv;
-  vision: boolean;
-  stream: boolean;
-}
-export interface LocalGpuInfo {
-  name?: string;
-  totalMiB?: number;
-  usedMiB?: number;
-  self?: { dedicatedMiB: number; sharedMiB: number };
-}
-const eq = (e: LocalEngine) => `?engine=${e}`;
-export const localAiStatus = (e: LocalEngine = "qwen") => j<LocalAiStatus>(`/api/localai/status${eq(e)}`, { timeoutMs: 12000 });
-export const localAiStart = (e: LocalEngine = "qwen") => j<LocalAiStatus>(`/api/localai/start${eq(e)}`, POST());
-export const localAiStop = (e: LocalEngine = "qwen") => j<LocalAiStatus>(`/api/localai/stop${eq(e)}`, POST());
-export const localAiApply = (settings: LocalAiSettings | StrataSettings, e: LocalEngine = "qwen") =>
-  j<LocalAiStatus>(`/api/localai/settings${eq(e)}`, POST({ settings }));
-export const localGpuInfo = (e: LocalEngine = "qwen") => j<LocalGpuInfo>(`/api/localai/gpu${eq(e)}`, { timeoutMs: 15000 });
 
 // ── 用户的电脑（输入框下方的设备芯片，能力位 devices）─────────────────────────
 export interface DeviceRow {
@@ -718,6 +573,9 @@ export const answerAsk = (
 
 // ── 项目（显示名 ↔ workspace 绝对路径）─────────────────────────────────────
 export const listProjects = () => j<any[]>("/api/projects");
+// 会话协作（server/family-routes.ts）：父子台账、未读、在干活的 Claude 子会话；一个会话的相关会话
+export const getFamily = () => j<import("./session-family.ts").FamilyState>("/api/family");
+export const getRelatedSessions = (id: string) => j<any>(`/api/family/related/${encodeURIComponent(id)}`);
 export const createProject = (name: string) => j("/api/projects", POST({ mode: "blank", name }));
 export const importProject = (path: string) => j("/api/projects", POST({ mode: "existing", path }));
 // 置顶 / 隐藏：身份是 workspace 绝对路径（隐式项目也能设），POST 而非 PATCH
@@ -789,14 +647,16 @@ export async function sessionStatus(id: string, timeoutMs?: number): Promise<Ses
 }
 
 // 直播镜像：附着到一个正在运行的会话（本机断线重连 / 另一台设备发起的），
-// 回放本轮已发生的事件后持续直播到本轮结束。409 = 会话没在跑。
+// 回放本轮已发生的事件后持续直播到本轮结束。409 = 会话没在跑，或在跑的已不是 runId 那一轮（底座切错了，重新对账）。
 export async function sessionStream(
   id: string,
   onEvent: (ev: any) => void,
   signal?: AbortSignal,
   onAlive?: () => void,
+  runId?: string | null,
 ): Promise<void> {
-  const res = await hfetch(withProto(`/api/sessions/${encodeURIComponent(id)}/stream`), { signal });
+  const q = runId ? `?runId=${encodeURIComponent(runId)}` : "";
+  const res = await hfetch(withProto(`/api/sessions/${encodeURIComponent(id)}/stream${q}`), { signal });
   if (!res.ok || !res.body) {
     const err = new Error(`HTTP ${res.status}`) as Error & { status?: number };
     err.status = res.status;
@@ -843,6 +703,11 @@ export interface MemoryMeta {
   external?: boolean; // K9：写它的会话读过外部内容
   rejectedAt?: string;
   rejectReason?: string;
+  // 离线记忆整理（能力位 memory-dream）：写它的会话、整理时对照原对话的复核意见（reviewedAt 早于 updated 就不算数——内容改过了）
+  sourceSession?: string;
+  reviewedAt?: string;
+  reviewVerdict?: "supported" | "unclear" | "contradicted";
+  reviewNote?: string;
   issues: string[];
 }
 export interface MemoryNote extends MemoryMeta {
@@ -889,6 +754,40 @@ export interface MemoryOverview {
   emptyProjects: number;
 }
 export const memoryOverview = () => j<MemoryOverview>("/api/memory/overview");
+// 离线记忆整理（服务端能力位 "memory-dream"）：这一处上次整理的结果、还有多少没复核、现在整理（后台跑，做完再拉一次状态）
+export interface MemoryDreamSummary {
+  at: string;
+  trigger: "idle" | "manual";
+  model: string;
+  reviewed: number;
+  kept: number;
+  promoted: string[];
+  rewritten: string[];
+  merged: string[];
+  retired: string[];
+  created: string[];
+  notApplied: string[];
+  unparsed?: number; // 模型答了却取不出 JSON、跳过的批数
+  sessionsLooked: number;
+  tokens: { input: number; output: number };
+  ms: number;
+  aborted?: boolean;
+  error?: string;
+}
+export interface MemoryDreamStatus {
+  enabled: boolean;
+  running: boolean;
+  backlog: number;
+  state: { lastAttemptAt?: string; lastDreamAt?: string; last?: MemoryDreamSummary };
+}
+export const memoryDreamStatus = (ws: string) => j<MemoryDreamStatus>(`/api/memory/dream?${inWorkspace(ws)}`);
+// 不抛：409 = 已经有一次整理在跑（busy）
+export async function startMemoryDream(ws: string): Promise<{ ok: boolean; busy?: boolean; error?: string }> {
+  const res = await hfetch("/api/memory/dream", POST(wsBody(ws)));
+  if (res.ok) return { ok: true };
+  const body = await res.json().catch(() => ({}));
+  return { ok: false, busy: res.status === 409, error: String(body?.error ?? `HTTP ${res.status}`) };
+}
 // 晋升不抛：校验不过带回问题清单；同一个 topic 已有生效条目时带回冲突（界面给「替换它」，再带 supersedes 发一次）；
 // code "global_budget" = 全局层生效的条目合计超了上限（K7）
 export type PromoteResult = { ok: true } | { ok: false; error: string; code?: string; conflicts?: Array<{ id: string; title: string }> };
@@ -960,9 +859,26 @@ export const fsMkdir = (path: string) => j("/api/fs/mkdir", POST({ path }));
 export const listDir = (path: string) => j(`/api/files?path=${encodeURIComponent(path)}`);
 // U4（K08）：sessionId = 落进这个会话的工作区（新对话还没有 id 时不传，服务端用全局工作区）。返回服务端实际落盘的
 // 工作区相对路径——会话附件目录里同名不覆盖，会被加序号。旧服务端回的 path 就是传进去的那个。
-export async function uploadFile(destPath: string, file: File, sessionId?: string | null): Promise<string> {
+//
+// 分段：chunked = 服务端报了能力位 upload-chunks（调用方按 app.compat 判）。这时大于 UPLOAD_CHUNK 的文件切段、同一个上传 id
+// 按偏移量顺序发，最后一段 last=1 服务端才落成正式文件——手机外网经 Cloudflare 隧道时单个请求体超过 100MB 会被直接拒掉。
+// 任何一段失败整个上传报错（不续传，下次从头来；服务端的半截暂存会过期清理）。小文件、老服务端照旧一次发完。
+const UPLOAD_CHUNK = 32 * 1024 * 1024;
+const MIN_CHUNK_BYTES_PER_SEC = 50 * 1024; // 每段超时按最慢 50KB/s 给足（32MB 约 11 分钟），至少两分钟
+
+function uploadedPath(body: any, destPath: string): string {
+  return typeof body?.path === "string" && body.path ? body.path.replace(/\\/g, "/") : destPath;
+}
+
+export async function uploadFile(
+  destPath: string,
+  file: File,
+  sessionId?: string | null,
+  opts: { chunked?: boolean } = {},
+): Promise<string> {
   const q = new URLSearchParams({ path: destPath });
   if (sessionId) q.set("sessionId", sessionId);
+  if (opts.chunked && file.size > UPLOAD_CHUNK) return uploadChunked(q, file, destPath);
   const res = await hfetch(`/api/files/upload?${q}`, {
     method: "POST",
     headers: { "content-type": "application/octet-stream" },
@@ -970,11 +886,38 @@ export async function uploadFile(destPath: string, file: File, sessionId?: strin
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   try {
-    const body = await res.json();
-    return typeof body?.path === "string" && body.path ? body.path.replace(/\\/g, "/") : destPath;
+    return uploadedPath(await res.json(), destPath);
   } catch {
     return destPath;
   }
+}
+
+async function uploadChunked(base: URLSearchParams, file: File, destPath: string): Promise<string> {
+  const id = `up${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+  let result = destPath;
+  for (let offset = 0; offset < file.size; offset += UPLOAD_CHUNK) {
+    const piece = file.slice(offset, offset + UPLOAD_CHUNK);
+    const last = offset + piece.size >= file.size;
+    const q = new URLSearchParams(base);
+    q.set("uploadId", id);
+    q.set("offset", String(offset));
+    if (last) q.set("last", "1");
+    const res = await hfetch(`/api/files/upload?${q}`, {
+      method: "POST",
+      headers: { "content-type": "application/octet-stream" },
+      body: piece,
+      timeoutMs: Math.max(120_000, Math.ceil((piece.size / MIN_CHUNK_BYTES_PER_SEC) * 1000)),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (last) {
+      try {
+        result = uploadedPath(await res.json(), destPath);
+      } catch {
+        /* 回包读不出来就用传进去的路径（同单发） */
+      }
+    }
+  }
+  return result;
 }
 
 // ── 预览 ──────────────────────────────────────────────────────────────────────
@@ -982,36 +925,51 @@ export const stopPreviews = (serviceId?: string) =>
   j("/api/preview/stop", POST(serviceId ? { serviceId } : {})).catch(() => {});
 
 // ── Agent 浏览器（screencast 直播 + 输入回传）────────────────────────────────
+// 按会话各开一份（服务端能力位 browser-session）：每个请求都带 sid = 这个会话的 id（"" = 还没有会话 id 的新对话，用默认那份）。
+// GET 走查询串、POST 进请求体——不加自定义请求头（离线 apk 跨源访问 bridge，预检只放行 Content-Type / Authorization）。
+// 旧后端不认 sessionId，原样忽略（那时全进程只有一个浏览器）。
 export interface BrowserTab {
   id: string;
   url: string;
   title: string;
   active: boolean;
 }
-export const browserState = () =>
-  j<{ alive: boolean; url?: string; viewport?: { width: number; height: number }; tabs?: BrowserTab[] }>("/api/browser/state");
-export const browserNavigate = (body: { url?: string; dir?: "back" | "forward" }) =>
-  j<{ ok: boolean; url: string }>("/api/browser/navigate", POST(body));
-export const browserInput = (body: Record<string, unknown>) =>
-  j<{ ok: boolean; url: string }>("/api/browser/input", POST(body));
-export const browserResize = (body: { preset?: "mobile" | "tablet" | "desktop"; width?: number; height?: number }) =>
-  j<{ ok: boolean; viewport: { width: number; height: number } }>("/api/browser/resize", POST(body));
-// 标签页：＋新建（浏览器没跑时会顺手拉起）、点选切换、×关闭（最后一个=关整个浏览器）
-export const browserTabNew = (url?: string) =>
-  j<{ ok: boolean; tabs: BrowserTab[]; url: string }>("/api/browser/tabs/new", POST(url ? { url } : {}));
-export const browserTabActivate = (id: string) =>
-  j<{ ok: boolean; tabs: BrowserTab[]; url: string }>("/api/browser/tabs/activate", POST({ id }));
-export const browserTabClose = (id: string) =>
-  j<{ ok: boolean; tabs: BrowserTab[]; alive: boolean }>("/api/browser/tabs/close", POST({ id }));
+export interface BrowserStateInfo {
+  alive: boolean;
+  url?: string;
+  viewport?: { width: number; height: number };
+  tabs?: BrowserTab[];
+  mounted?: boolean; // 这个会话的浏览器里有标签（挂载状态灯）；旧后端没有
+  isolated?: boolean; // 这个会话开着隔离存储；旧后端没有
+}
+const sidQuery = (sid: string) => `sessionId=${encodeURIComponent(sid)}`;
+export const browserState = (sid: string) => j<BrowserStateInfo>(`/api/browser/state?${sidQuery(sid)}`);
+export const browserNavigate = (sid: string, body: { url?: string; dir?: "back" | "forward" }) =>
+  j<{ ok: boolean; url: string }>("/api/browser/navigate", POST({ ...body, sessionId: sid }));
+export const browserInput = (sid: string, body: Record<string, unknown>) =>
+  j<{ ok: boolean; url: string }>("/api/browser/input", POST({ ...body, sessionId: sid }));
+export const browserResize = (sid: string, body: { preset?: "mobile" | "tablet" | "desktop"; width?: number; height?: number }) =>
+  j<{ ok: boolean; viewport: { width: number; height: number } }>("/api/browser/resize", POST({ ...body, sessionId: sid }));
+// 标签页：＋新建（浏览器没跑时会顺手拉起）、点选切换、×关闭（最后一个=关掉这个会话的浏览器）
+export const browserTabNew = (sid: string, url?: string) =>
+  j<{ ok: boolean; tabs: BrowserTab[]; url: string }>("/api/browser/tabs/new", POST(url ? { url, sessionId: sid } : { sessionId: sid }));
+export const browserTabActivate = (sid: string, id: string) =>
+  j<{ ok: boolean; tabs: BrowserTab[]; url: string }>("/api/browser/tabs/activate", POST({ id, sessionId: sid }));
+export const browserTabClose = (sid: string, id: string) =>
+  j<{ ok: boolean; tabs: BrowserTab[]; alive: boolean }>("/api/browser/tabs/close", POST({ id, sessionId: sid }));
+// 隔离存储（按会话）：开 / 关都会关掉这个会话现有的标签（restarted = 关掉了正在用的浏览器）
+export const browserIsolate = (sid: string, on: boolean) =>
+  j<{ ok: boolean; isolated: boolean; restarted: boolean }>("/api/browser/isolate", POST({ sessionId: sid, on }));
 
 // 帧流（SSE over fetch，同 runStream 的读法；面板可见时才订阅，关了就断）。
 // native=1：桌面壳原生视图观众——后端不发 frame，只发 state/tabs/pointer。
 export async function browserStream(
+  sid: string,
   onEvent: (ev: any) => void,
   signal?: AbortSignal,
   native = false,
 ): Promise<void> {
-  const res = await hfetch(`/api/browser/stream${native ? "?native=1" : ""}`, { signal });
+  const res = await hfetch(`/api/browser/stream?${sidQuery(sid)}${native ? "&native=1" : ""}`, { signal });
   if (!res.ok || !res.body) {
     const err = new Error(`HTTP ${res.status}`) as Error & { status?: number };
     err.status = res.status;
@@ -1063,6 +1021,8 @@ export interface RunBody {
   goal?: { verify?: string; maxRounds?: number; maxMinutes?: number };
   // 引用会话：被引用对话的 id（服务端能力位有 "session-refs" 才发）
   refs?: string[];
+  // 项目对话：新会话以项目形态建（服务端能力位有 "project-mode" 才发；只在第一条消息里有意义）
+  shape?: "project";
 }
 
 // O8（N39）：这个会话的用量账本（厂商 × 型号 × 任务；服务端能力位有 "usage-ledger" 才有）
@@ -1077,6 +1037,31 @@ export interface UsageRow {
   calls: number;
 }
 export const sessionUsage = (id: string) => j<{ rows: UsageRow[] }>(`/api/sessions/${encodeURIComponent(id)}/usage`);
+
+// 项目对话的概览（server/project-routes.ts；服务端能力位有 "project-mode" 才有）
+export interface ProjectThread {
+  id: string;
+  name: string;
+  title: string;
+  agent: "dimensio" | "claude";
+  state: "working" | "idle";
+  waiting: boolean; // 挂着等用户点的卡（提问 / 权限 / 计划）
+  resolved: boolean;
+  report: string; // 最新回复的开头
+  at: number;
+}
+export interface ProjectView {
+  instructions: string;
+  instructionsMax: number;
+  threads: ProjectThread[];
+  memory: { name: string; size: number; at: number }[];
+  limits: { maxThreads: number; maxLive: number };
+}
+const projectPath = (id: string, tail = "") => `/api/project/${encodeURIComponent(id)}${tail}`;
+export const getProject = (id: string) => j<ProjectView>(projectPath(id));
+export const saveProjectInstructions = (id: string, instructions: string) => j<ProjectView>(projectPath(id), POST({ instructions }));
+export const resolveProjectThread = (id: string, thread: string, resolved: boolean) => j<{ ok: boolean; resolved: boolean }>(projectPath(id, "/resolve"), POST({ thread, resolved }));
+export const readProjectMemory = (id: string, name: string) => j<{ name: string; content: string }>(projectPath(id, `/memory?name=${encodeURIComponent(name)}`));
 
 // E3（G7）：输入框 / 面板的技能清单（服务端能力位有 "commands" 才有；内置命令在前端 lib/slash.ts）
 export interface CommandList {
@@ -1263,3 +1248,52 @@ export async function dockTermStream(
   }
   await readSse(res, onEvent);
 }
+
+// ── 拉取请求（审阅面板顶上的 PR 卡，能力位 pr；数据在 bridge，见 server/pr.ts）────────────────────
+export interface PrCheck {
+  name: string;
+  bucket: "pass" | "fail" | "pending" | "skipping" | "cancel" | string;
+  url?: string;
+  workflow?: string;
+}
+export interface PrRow {
+  url: string;
+  repo: string;
+  number: number;
+  title: string;
+  state: "open" | "draft" | "queued" | "merged" | "closed" | string;
+  isDraft?: boolean;
+  head: string;
+  base: string;
+  own?: boolean;
+  autoFix: boolean;
+  error?: string;
+  checks: { total: number; passing: number; failing: number; pending: number; skipped: number; failingChecks?: string[] } | null;
+  checkList: PrCheck[];
+  reviewDecision?: string | null;
+  mergeable?: string;
+  mergeStateStatus?: string;
+}
+export interface PrView {
+  available: boolean;
+  reason?: string;
+  gh?: { ok: boolean; reason?: string; limited?: boolean };
+  git?: { git: boolean; branch?: string; github?: boolean; repo?: string; base?: string };
+  prs?: PrRow[];
+  monitor?: { autoFix: boolean; autoFixSet: boolean | null; autoFixDefault: boolean };
+  fix?: { paused: string; lastWakeAt: number; streak: number; wakes: number; lastError: string } | null;
+  pollMs?: number;
+}
+export const prView = (session: string, refresh = false) =>
+  j<PrView>(`/api/pr?session=${encodeURIComponent(session)}${refresh ? "&refresh=1" : ""}`, { timeoutMs: 30_000 });
+export const prOp = (session: string, op: "bind" | "unbind" | "monitor" | "refresh", args: { url?: string; autoFix?: boolean | null } = {}) =>
+  j<{ ok: boolean; result: any; view: PrView | null }>("/api/pr", { ...POST({ session, op, ...args }), timeoutMs: 30_000 });
+// ── 工作区协同（服务端能力位 workspace-collab）：「用户在看什么」上报、应答 agent 的草稿请求 ──────────────
+export const uiState = (body: { clientId: string; client: string; state: Record<string, unknown> }) =>
+  j("/api/ui/state", { ...POST(body), timeoutMs: 8000 });
+export const uiAnswer = (id: string, result: Record<string, unknown>) =>
+  j<{ ok: boolean }>("/api/ui/answer", { ...POST({ id, result }), timeoutMs: 15000 });
+// ── 会话管理（稍后发送 / 改名 / 归档 / 输入建议 / 通知在场）：接口调用写在 lib/sessmgmt.svelte.ts，这里只把底层请求借出去 ──
+export const sessJson = j;
+export const sessPost = POST;
+export const sessFetch = hfetch;

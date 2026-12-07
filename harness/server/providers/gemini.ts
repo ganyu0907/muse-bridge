@@ -4,8 +4,10 @@ import type { AdapterConfig, Capabilities, ProviderAdapter } from "./types.ts";
 import { readSSE } from "./sse.ts";
 import { httpErrorEvent, streamErrorEvent } from "./classify.ts";
 import { observeWire } from "./wire-fingerprint.ts";
+import { fetchReconnect } from "../net-proxy.ts";
 import { modelLimits, modelSupportsImages, modelSupportsVideo, providerMediaBudget } from "../catalog.ts";
 import { applyCustomThinking } from "../custom-tiers.ts";
+import { applyCustomParams } from "../custom-params.ts";
 import type { CustomWire } from "./types.ts";
 
 // Google Gemini via the AI-Studio REST endpoint (generativelanguage.googleapis.com,
@@ -41,8 +43,10 @@ function thinkingConfig(model: string, level: string): Record<string, unknown> |
   }
   if (GEN3_PLUS.test(model)) {
     // thinkingLevel: MINIMAL | LOW | MEDIUM | HIGH. MINIMAL 只有 3.5 Flash 有（3.1 Pro 拒收），catalog 只给 3.5 Flash 这一档。
-    // xhigh / max 只可能来自没走 clamp 的旧值——落到 HIGH，Gemini 3 没有更高的档。
-    const lv = level === "max" || level === "xhigh" ? "HIGH" : level.toUpperCase();
+    // Gemini 4 Hydrogen / Neon 多一档 XHIGH（2026-12-02 Vertex 实测；Argon / Carbon 发 XHIGH 是 400）。别的型号上
+    // xhigh / max 只可能来自没走 clamp 的旧值——落到 HIGH。
+    const top = /gemini-4-(?:hydrogen|neon)/i.test(model) ? "XHIGH" : "HIGH";
+    const lv = level === "max" || level === "xhigh" ? top : level.toUpperCase();
     return { thinkingLevel: lv, includeThoughts: true };
   }
   // Gemini 2.5: budget in tokens. -1 = automatic. 2.5-pro can't be 0.
@@ -82,7 +86,7 @@ export function createGeminiAdapter(cfg: AdapterConfig): ProviderAdapter {
 
       const url = `${baseUrl}/models/${encodeURIComponent(cfg.model)}:streamGenerateContent?alt=sse`;
       observeWire(turn, "gemini", body);
-      const res = await fetch(url, {
+      const res = await fetchReconnect(url, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -206,7 +210,10 @@ function encode(turn: Turn, model: string, caps: Capabilities, custom?: CustomWi
         functionDeclarations: turn.tools.map((t) => ({
           name: t.name,
           description: t.description,
-          parameters: sanitizeSchema(t.parameters),
+          // parametersJsonSchema 收完整的 JSON Schema；老的 parameters 字段是 OpenAPI 子集，MCP 工具常见的 const、type 数组、
+          // exclusiveMinimum、patternProperties 等关键字一个都不认——只要挂着的工具里有一个带这些，整个会话每次请求都 400
+          //（2026-11-13 在 Vertex 的 Gemini 4 Argon 上实测：同一份 schema 旧字段 400、新字段 200）。两个字段互斥，不能同发。
+          parametersJsonSchema: sanitizeSchema(t.parameters),
         })),
       },
     ];
@@ -232,7 +239,8 @@ function encode(turn: Turn, model: string, caps: Capabilities, custom?: CustomWi
   const level = turn.budget.thinking ?? "off";
   if (custom) {
     // 自定义服务：按型号的档位表写 generationConfig.thinkingConfig（共用 applyTier），不按型号名猜
-    const out = applyCustomThinking(body, custom.model, level, { protocol: "gemini" });
+    // 模型中心里给这个型号设的调用参数：写进 generationConfig，额外请求体里的 "gemini": {…} 最后深合并
+    const out = applyCustomParams(applyCustomThinking(body, custom.model, level, { protocol: "gemini" }), custom.model?.params, "gemini", caps.maxOutputTokens);
     if (turn.hints?.providerExtras) Object.assign(out, turn.hints.providerExtras);
     return out;
   }
@@ -304,14 +312,13 @@ function toolResultText(b: Extract<Block, { t: "tool_result" }>): string {
     .join("\n");
 }
 
-// Gemini's function-declaration schema is an OpenAPI subset and rejects a few
-// JSON-Schema-isms (notably $schema and additionalProperties). Strip them.
+// 工具 schema 走 parametersJsonSchema（完整 JSON Schema），只去掉 $schema 这个方言声明；additionalProperties 等一律原样保留。
 function sanitizeSchema(schema: unknown): unknown {
   if (Array.isArray(schema)) return schema.map(sanitizeSchema);
   if (schema && typeof schema === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(schema as Record<string, unknown>)) {
-      if (k === "$schema" || k === "additionalProperties") continue;
+      if (k === "$schema") continue;
       out[k] = sanitizeSchema(v);
     }
     return out;

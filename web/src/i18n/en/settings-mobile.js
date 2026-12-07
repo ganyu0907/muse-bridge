@@ -20,9 +20,6 @@ export default {
   '顺序': 'Order',
   '明亮': 'Light',
   '跟随系统明暗': 'Match system appearance',
-  '分页跟随主页明暗': 'Pages match Home appearance',
-  '分页跟随主页': 'Pages match Home',
-  '跟随系统：主页明暗随系统深色模式切换；分页跟随：对话分页与主页明暗联动。': 'Match system appearance: Home switches between light and dark with your system. Pages match Home: chat pages switch between light and dark along with Home.',
   '原图加载': 'Load full-resolution images',
   '开启后相册/图集查看直接加载原图（连滑预载也按原图进行，清晰度最高但流量大、慢网明显变慢）；关闭时先看 1280px 轻量图，双指放大会自动换成原图。下次打开图片时生效。': 'When on, the photo viewer loads original images directly, including preloading as you swipe. Images are sharpest, but this uses more data and is noticeably slower on slow networks. When off, you see a lightweight 1280px image first, and pinching to zoom switches to the original automatically. Takes effect the next time you open an image.',
   '输入建议': 'Prompt suggestions',
@@ -71,7 +68,7 @@ export default {
   '授予无障碍权限': 'Allow accessibility access',
   '无障碍权限': 'Accessibility access',
   '已开启 · Claude 可读屏并代你点按输入': 'On · Claude can read the screen, tap, and type for you',
-  '未开启 · 点此到系统设置打开「Claude Bridge」': 'Off · Tap to turn on “Claude Bridge” in Settings',
+  '未开启 · 点此到系统设置打开「Bridge」': 'Off · Tap to turn on “Bridge” in Settings',
   '保持后台运行': 'Keep running in background',
   '已豁免省电': 'Battery usage: Unrestricted',
   '未豁免 · 点此关闭省电限制，否则会被系统杀掉': 'Optimized · Tap to turn off battery optimization so the system doesn’t stop the app',
@@ -110,11 +107,10 @@ export default {
   '管理 Claude Code / dimensio / Codex 的技能、MCP 连接器与插件，每个扩展可勾选生效的 agent。': 'Manage skills, MCP connectors, and plugins for Claude Code, dimensio, and Codex. Choose which agents each extension is enabled for.',
   '流体壁纸': 'Fluid wallpaper',
   '仅暗主题背景': 'Dark theme only',
-  '模拟参数': 'Simulation parameters',
-  '恢复默认（Orange set）': 'Reset to defaults (Orange set)',
 
   // —— 壁纸 ——
   '明亮壁纸预览': 'Light wallpaper preview',
+  '实景预览': 'Live Preview',
   '深色壁纸预览': 'Dark wallpaper preview',
   '明亮 · {name}': 'Light · {name}',
   '深色 · {name}': 'Dark · {name}',
@@ -154,6 +150,10 @@ export default {
   '当前线路': 'Current route',
   '局域网直连': 'LAN direct',
   'Cloudflare 隧道': 'Cloudflare Tunnel',
+  // 多条公网线路（服务器配了备用线路时，「当前线路」下面每条线路一行）
+  '使用中 · {ms}': 'In use · {ms}',
+  '备用 · {ms}': 'Standby · {ms}',
+  '测速中…': 'Measuring…',
   '反馈会直接写进开发者的库；服务器重启换了隧道地址时，在「服务器地址」里填新地址重连。': 'Feedback goes straight to the developer. If the server restarts with a new tunnel URL, enter the new URL in “Server URL” to reconnect.',
 
   // 更换服务器地址弹窗

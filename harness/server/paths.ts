@@ -84,6 +84,42 @@ export function configFile(): string {
   return guard("运行配置文件", fromEnv("DIMENSIO_CONFIG_FILE") ?? path.resolve(dataHome(), "runtime-config.json"));
 }
 
+// 会话协作（session-family.ts）：父子会话台账与还没送达的会话消息（收件箱、发往 bridge 的外发箱）。放在运行配置同目录
+// （同 prefs.json），跟着数据目录走；不另设环境变量。
+export function sessionFamilyFile(): string {
+  return guard("会话协作台账", path.join(path.dirname(configFile()), "session-family.json"));
+}
+
+// 项目对话（project-mode.ts）：每条项目对话的项目说明与讨论串「已解决」标记；项目记忆每个项目对话一个子目录。
+// 同会话协作台账，放在运行配置同目录、跟着数据目录走；不另设环境变量。
+export function projectModeFile(): string {
+  return guard("项目对话台账", path.join(path.dirname(configFile()), "project-mode.json"));
+}
+
+export function projectMemoryRoot(): string {
+  return guard("项目记忆目录", path.join(path.dirname(configFile()), "project-memory"));
+}
+
+// 子 agent 的隔离 worktree（agent/subagent/worktree.ts）：每个一个子目录。同会话协作台账，放在运行配置同目录、跟着数据目录走；
+// 不另设环境变量。
+export function worktreesRoot(): string {
+  return guard("子 agent worktree 目录", path.join(path.dirname(configFile()), "worktrees"));
+}
+
+// 分段上传的暂存目录（upload-chunks.ts）：每个进行中的上传一个 <上传 id>.part，最后一段到齐才搬进工作区。放在服务端自己的
+// 数据目录里（同运行配置目录、跟着数据目录走），不放工作区——客户端给的 id / 路径都碰不到它的位置；不另设环境变量。
+export function uploadStagingDir(): string {
+  return guard("分段上传暂存目录", path.join(path.dirname(configFile()), "upload-staging"));
+}
+
+// 用户级的 agent 定义目录（Claude Code 的 ~/.claude/agents 与 dimensio 自己的 ~/.dimensio/agents）。测试进程只认临时目录下的
+// （测试把 HOME / USERPROFILE 指到临时目录才读得到），否则一个都不给。
+export function userAgentDirs(): string[] {
+  const home = os.homedir();
+  const dirs = [path.join(home, ".claude", "agents"), path.join(home, ".dimensio", "agents")];
+  return inTestProcess() ? dirs.filter((d) => underTmp(d)) : dirs;
+}
+
 // 自定义模型服务（custom-providers.ts）：providers.json 是地址与备注，同目录的 connector-secrets.* 是加密的 API key。
 export function customProvidersDir(): string {
   return guard("自定义模型服务目录", fromEnv("DIMENSIO_CUSTOM_PROVIDERS_DIR") ?? path.resolve(dataHome(), "custom-providers"));
@@ -114,9 +150,15 @@ export function projectsRoot(): string {
   return guard("项目根目录", fromEnv("PROJECTS_ROOT") ?? path.join(os.homedir(), "Dimensio Projects"));
 }
 
-// 共享浏览器的持久配置档（登录态跨会话保留，cdp.ts getSharedBrowser）。租户实例的数据目录各自独立，配置档也就各是各的。
+// 共享无头浏览器的持久配置档（登录态跨会话保留，cdp.ts 的共享宿主）。租户实例的数据目录各自独立，配置档也就各是各的。
 export function browserProfileDir(): string {
   return guard("浏览器配置档", fromEnv("DIMENSIO_BROWSER_PROFILE") ?? path.resolve(dataHome(), "browser-profile"));
+}
+
+// 哪些会话开了浏览器「隔离存储」（cdp.ts setBrowserIsolated，会话 id 列表）。放在运行配置同目录（同 prefs.json），
+// 跟着数据目录走；不另设环境变量。
+export function browserIsolationFile(): string {
+  return guard("浏览器隔离存储开关", path.join(path.dirname(configFile()), "browser-isolated.json"));
 }
 
 // 启动时的默认工作区；配置里 `workspace: ""` 就回到它。
@@ -127,6 +169,23 @@ export function defaultWorkspace(): string {
 // 机器级 GUIDE（对所有工作区生效，注入 system prompt）。
 export function globalGuideFile(): string {
   return guard("全局 GUIDE", fromEnv("DIMENSIO_GLOBAL_GUIDE") ?? path.join(os.homedir(), ".dimensio", "GUIDE.md"));
+}
+
+// 用户级的 agent 配置目录（hooks 的 settings.json、技能 skills/、命令 commands/）：默认 ~/.dimensio 与 ~/.claude，
+// 前面的优先。DIMENSIO_USER_CONFIG_DIRS 按 PATH 分隔符给出就只认它们。测试进程只认临时目录下的，没给就一个都没有
+// （不读本机真实的 ~/.claude）。
+export function userConfigDirs(): string[] {
+  const list = process.env.DIMENSIO_USER_CONFIG_DIRS;
+  const dirs =
+    list !== undefined
+      ? list.split(path.delimiter).map((s) => s.trim()).filter(Boolean).map((s) => path.resolve(s))
+      : [path.join(os.homedir(), ".dimensio"), path.join(os.homedir(), ".claude")];
+  return inTestProcess() ? dirs.filter((d) => underTmp(d)) : dirs;
+}
+
+// 项目级 hooks 的信任记录（工作区 + 配置内容哈希）。放在运行配置同目录、跟着数据目录走；不另设环境变量。
+export function hookTrustFile(): string {
+  return guard("hooks 信任记录", path.join(path.dirname(configFile()), "hook-trust.json"));
 }
 
 // .env（各家 API key）。测试进程只认显式指到临时目录下的文件，否则一个都不加载。

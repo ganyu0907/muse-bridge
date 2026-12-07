@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { WIDE_MQ } from "./lib/breakpoints.ts";
   // 应用壳：侧栏 | 对话 | 工作区 三栏（≥700px），手机单栏 + 抽屉 + 底部工作区；浮层路由、灯箱、提示、返回键链。
   //
   // 布局门槛：700 = 分栏（折叠屏展开约 752px 也算宽）；1100 = 真宽，侧栏与工作区可以并存。
@@ -10,9 +11,11 @@
     boot,
     closeDock,
     closePane,
+    dockCards,
     handleDockShortcut,
     openInSplit,
     openSession,
+    setHostOpenSettings,
     setHostPickWorkspace,
     suspendLiveStreams,
     type ArtifactItem,
@@ -20,6 +23,9 @@
   import { setThemeRoot } from "./lib/theme.ts";
   import { closeTopLayer, pushLayer } from "./lib/layers.ts";
   import { setArtifactHost } from "./lib/open-artifact.ts";
+  import { setMediaHost, type MediaHost } from "./lib/open-media.ts";
+  import { startWorkspaceCollab } from "./lib/workspace-collab.svelte.ts";
+  import { startBrowserMount } from "./lib/browser-mount.svelte.ts";
   import { fade, pop } from "./lib/motion.ts";
   import { edgeSwipe, haptic } from "./lib/touch.ts";
   import Icon from "./components/ui/Icon.svelte";
@@ -32,54 +38,69 @@
   import SettingsSheet from "./components/sheets/SettingsSheet.svelte";
   import CheckpointsSheet from "./components/sheets/CheckpointsSheet.svelte";
   import MemorySheet from "./components/sheets/MemorySheet.svelte";
-  import Dock from "./components/dock/Dock.svelte";
+  import HostedDock, { type DockView } from "./components/dock/HostedDock.svelte";
   import DragLayer from "./components/shell/DragLayer.svelte";
   import { dnd, dropTarget, type DragPayload, type DropPoint } from "./lib/dnd.svelte.ts";
   import { splitDropLabel, splitDropPlan, type Side } from "./lib/split.ts";
   import { t, tr } from "./lib/i18n.ts";
+  // 会话管理（稍后发送 / 输入建议 / 归档 / 通知偏好与在场）：随 App 挂载起停
+  import { startSessMgmt } from "./lib/sessmgmt.svelte.ts";
 
   // ── 宿主契约（bridge 的 HarnessPage 传进来；独立运行时全是默认值）──────────────────────────
   // embedded：作为 bridge 分页运行（主题作用域在本组件根、连接 / 系统栏归宿主、侧栏里有「主页」）
-  // filesView：宿主注入的工作区「文件」视图 snippet（透传给 Dock）
+  // dockView：宿主注入的工作区外壳（和 bridge 别的 agent 分页同一份）；不给 = 独立运行，没有工作区
   // pickWorkspace：宿主接管「选一个文件夹当工作空间」（返回绝对路径，空串 = 取消）
   // chatDrop：宿主的「把工作空间里的文件投给这个对话」落点 action，只挂在正文列 .main 上——
   //           这个节点的 class 只许静态写 + class: 指令（宿主会往上加 hx-dnd-on，动态 class={…} 会把它冲掉）
   // onExit：回宿主主页（侧栏「主页」行 + 返回键到底都走它）；宿主没有主页（单 agent 模式，dimensio 就是根页）传 null
+  // onOpenMedia：宿主接管「看图 / 看附件」（截图、用户发的图片与文件）——bridge 交给统一查看器（会话画廊）；不给就用自带灯箱
+  // onOpenSettings：宿主接管「设置」（侧栏设置按钮、首页的缺 Key / 连不上提示）；不给就开自己的设置面板
   // sidebarFoot：宿主往侧栏底部（设置按钮上方，整宽、不加任何外框）放的内容；不给就什么都不多
   let {
     embedded = false,
     onExit = null,
     sidebarFoot = null,
     onOpenArtifact = null,
-    filesView = null,
+    onOpenMedia = null,
+    dockView = null,
     pickWorkspace = null,
     chatDrop = null,
+    onOpenSettings = null,
   }: {
     embedded?: boolean;
     onExit?: (() => void) | null;
     sidebarFoot?: import("svelte").Snippet | null;
     onOpenArtifact?: ((artifact: ArtifactItem, sessionId: string) => void) | null;
-    filesView?: import("svelte").Snippet<
-      [{ ws: string; chatId: string; onExit: () => void; target: null | { seq: number; rel: string; open: string } }]
-    > | null;
+    onOpenMedia?: MediaHost | null;
+    dockView?: DockView | null;
     pickWorkspace?: null | (() => Promise<string>);
     chatDrop?: null | ((node: HTMLElement) => { destroy?: () => void } | void);
+    onOpenSettings?: null | (() => void);
   } = $props();
   const chatDropAction = (node: HTMLElement) => chatDrop?.(node) ?? undefined;
 
   // Q13：宿主的「打开产物」回调登记成全局的（诊断包导出这类 Feed 之外的地方也要交给宿主查看器）
   $effect(() => setArtifactHost(onOpenArtifact));
+  $effect(() => setMediaHost(onOpenMedia));
+  // 工作区协同：挂着的时候上报「用户在看什么」（agent 的 Workspace 工具读），卸载即停
+  onMount(startWorkspaceCollab);
+  // 工作区浏览器按会话各开一份：前台会话换了就对一次它的浏览器（挂载状态灯只在本会话有标签时亮）
+  onMount(startBrowserMount);
   // 产物卡：有宿主文件视图就进右侧工作区读，没有（独立 8799）才回落查看器 / 新窗口
   $effect(() => {
-    app.hasFilesView = !!filesView;
+    app.hasFilesView = !!dockView;
   });
   $effect(() => {
     setHostPickWorkspace(pickWorkspace);
     return () => setHostPickWorkspace(null);
   });
+  $effect(() => {
+    setHostOpenSettings(onOpenSettings);
+    return () => setHostOpenSettings(null);
+  });
 
   // ── 布局 ────────────────────────────────────────────────────────────────────────────
-  const mqWide = matchMedia("(min-width: 700px)");
+  const mqWide = matchMedia(WIDE_MQ);
   const mqRoomy = matchMedia("(min-width: 1100px)");
   let wide = $state(mqWide.matches);
   let roomy = $state(mqRoomy.matches);
@@ -87,6 +108,8 @@
   let peek = $state(false); // 700–1099 + 工作区开着时，侧栏以抽屉形式临时拉出
 
   const dockCol = $derived(wide && app.dockOpen);
+  // 工作区里有一张卡放大：那一栏盖过对话、铺满侧栏右边整行（同 Claude 分页的「放大铺满」——外壳的 .full 只铺满它所在的这一栏）
+  const dockMaxed = $derived(dockCol && !!dockCards.max && dockCards.open.includes(dockCards.max));
   // 侧栏真正摊开：偏好是开 + 放得下（真宽，或者工作区没开）
   const railShown = $derived(wide && railOpen && (roomy || !app.dockOpen));
   // 抽屉：手机的侧栏；或者宽屏里侧栏被工作区挤掉时的临时拉出
@@ -117,11 +140,25 @@
     peek = false;
   });
 
-  // ── 分栏占比：交界处拖拽调宽，双击复位；比例持久化（拖拽与恢复用同一套边界）─────────────────
-  const RATIO_MIN = 0.26;
-  const RATIO_MAX = 0.72;
-  const clampRatio = (r: number) => Math.min(RATIO_MAX, Math.max(RATIO_MIN, r));
-  let paneRatio = $state(clampRatio(Number(localStorage.getItem("harness.paneRatio")) || 0.44));
+  // ── 工作区宽度：交界处拖拽调宽，双击复位 ─────────────────────────────────────────────────
+  // 规则与 bridge 的统一工作区同一套（web/src/lib/dock/sizing.js，改那边要同步改这里）：
+  //   给对话留 medium 300 / 宽屏 360；工作区一列下限 medium 300 / 宽屏 360，并排 n 列 = 每列 269 + 缝 8 + 内边距 14
+  //   （两列 560、三列 837……）；并排还要这一行（去掉侧栏后）剩得下对话 360 + 余量 100：两列 ≥ 1020、三列 ≥ 1297。
+  //   没拖过就用和外壳一样的默认宽度（三列及以上每列按 320 给）。
+  // 拖出来的宽度存成「占这一行的比例」，一列、多列各记各的（多列默认更宽，拖出来的也不该回灌给一列）。
+  const chatMin = () => (roomy ? 360 : 300);
+  const dockNeed = (span: number) => (span <= 1 ? (roomy ? 360 : 300) : span * 269 + (span - 1) * 8 + 14);
+  const spanFits = (row: number) => {
+    let n = 1;
+    while (n < 6 && dockNeed(n + 1) + 460 <= row) n++;
+    return n;
+  };
+  const readRatio = (k: string) => {
+    const n = Number(localStorage.getItem(k));
+    return n > 0.1 && n < 0.95 ? n : null;
+  };
+  let paneRatio = $state<number | null>(readRatio("harness.dockRatio"));
+  let paneRatio2 = $state<number | null>(readRatio("harness.dockRatio2"));
   let splitting = $state(false);
   function splitDown(e: PointerEvent) {
     const bar = e.currentTarget as HTMLElement;
@@ -129,25 +166,58 @@
     const rect = shell.getBoundingClientRect();
     bar.setPointerCapture(e.pointerId);
     splitting = true;
+    const two = dockTwo;
+    const room = Math.max(1, rect.width - railW);
+    const lo = dockNeed(dockSpan);
+    const hi = Math.max(lo, room - chatMin());
     const move = (ev: PointerEvent) => {
-      const px = Math.max(340, rect.right - ev.clientX);
-      paneRatio = clampRatio(px / rect.width);
+      const px = Math.min(hi, Math.max(lo, rect.right - ev.clientX));
+      if (two) paneRatio2 = px / room;
+      else paneRatio = px / room;
     };
     const up = () => {
       splitting = false;
       bar.removeEventListener("pointermove", move);
       bar.removeEventListener("pointerup", up);
       bar.removeEventListener("pointercancel", up);
-      localStorage.setItem("harness.paneRatio", String(paneRatio));
+      bar.removeEventListener("lostpointercapture", up);
+      const r = two ? paneRatio2 : paneRatio;
+      if (r != null) localStorage.setItem(two ? "harness.dockRatio2" : "harness.dockRatio", String(r));
     };
     bar.addEventListener("pointermove", move);
     bar.addEventListener("pointerup", up);
     bar.addEventListener("pointercancel", up);
+    bar.addEventListener("lostpointercapture", up);
   }
   function splitReset() {
-    paneRatio = 0.44;
-    localStorage.removeItem("harness.paneRatio");
+    if (dockTwo) {
+      paneRatio2 = null;
+      localStorage.removeItem("harness.dockRatio2");
+      return;
+    }
+    paneRatio = null;
+    localStorage.removeItem("harness.dockRatio");
   }
+  let shellW = $state(0);
+  // 外壳回报此刻并排几列（1 = 叠成一列）
+  let dockSpan = $state(1);
+  $effect(() => {
+    if (!dockCol) dockSpan = 1;
+  });
+  const dockTwo = $derived(dockSpan >= 2);
+  const railW = $derived(railShown ? 272 : 0);
+  const spanOk = $derived(dockCol ? spanFits(shellW - railW) : 1);
+  // 宽度都按「这一行」（.shell 去掉侧栏）算，并钳住给对话留的下限——窗口变窄 / 侧栏展开时对话不会被挤没
+  const dockW = $derived.by(() => {
+    const row = `(100% - ${railW}px)`;
+    const two = dockTwo;
+    const r = two ? paneRatio2 : paneRatio;
+    const want = r != null ? `calc(${row} * ${r.toFixed(4)})`
+      : dockSpan >= 3 ? `max(clamp(640px, calc(${row} * .62), 1180px), ${dockSpan * 320 + (dockSpan - 1) * 8 + 14}px)`
+      : two ? `clamp(640px, calc(${row} * .62), 1180px)`
+      : roomy ? `clamp(400px, calc(${row} * .44), 760px)` : `clamp(320px, calc(${row} * .52), 560px)`;
+    return `width:clamp(${dockNeed(dockSpan)}px, ${want}, calc(${row} - ${chatMin()}px))`;
+  });
 
   // ── 抽屉：一个显式的位置状态机（x = 抽屉的 translateX，-宽 = 收起，0 = 摊开）──────────────
   // 左缘右滑跟手拉出、抽屉里左滑跟手收回；松手（或点遮罩 / 返回键）都从【当前位置】用弹簧走到终点，
@@ -377,6 +447,8 @@
     boot();
   });
 
+  onMount(() => startSessMgmt()); // 会话管理（见上方导入处）
+
   onMount(() => {
     const onWide = (e: MediaQueryListEvent) => (wide = e.matches);
     const onRoomy = (e: MediaQueryListEvent) => (roomy = e.matches);
@@ -432,7 +504,7 @@
 <!-- hxroot：主题根（令牌 / data-mode 挂这里；display:contents 不产生盒子，但照常参与继承——
      渲染在 .shell 之外的浮层从这里拿字色与字体）。 -->
 <div class="hxroot" bind:this={rootEl}>
-  <div class="shell" class:wide class:embedded class:docked={dockCol} class:splitting>
+  <div class="shell" class:wide class:embedded class:docked={dockCol} class:splitting bind:clientWidth={shellW}>
     {#if wide}
       <aside class="rail" class:shown={railShown} aria-hidden={!railShown}>
         <div class="rail-in">
@@ -501,14 +573,19 @@
     {#if dockCol}
       <div
         class="splitter"
+        class:off={dockMaxed}
         role="separator"
         aria-orientation="vertical"
         title={t("拖拽调整左右占比（双击复位）")}
         onpointerdown={splitDown}
         ondblclick={splitReset}
       ></div>
-      <div class="pv-col" style="width:{paneRatio * 100}%">
-        <Dock docked {filesView} />
+      <div class="pv-col" class:maxed={dockMaxed} style={dockMaxed ? `left:${railW}px` : dockW}>
+        {#if dockView}
+          <HostedDock view={dockView} docked {spanOk} bind:span={dockSpan} />
+        {:else}
+          <p class="no-dock">{t("工作区由 bridge 宿主提供；独立运行模式没有工作区")}</p>
+        {/if}
       </div>
     {/if}
   </div>
@@ -530,8 +607,8 @@
   {/if}
 
   <!-- 手机：工作区是整屏的底部层 -->
-  {#if !wide && app.dockOpen}
-    <Dock {filesView} />
+  {#if !wide && app.dockOpen && dockView}
+    <HostedDock view={dockView} />
   {/if}
 
   {#if app.vendorMenu}
@@ -768,11 +845,65 @@
     width: 2px;
     background: var(--accent);
   }
+  /* 触屏（折叠屏展开 / 平板）：6px 手指按不中、又没有悬停——热区放宽到 24px（照样骑缝），
+     缝的正中常亮一枚竖把手，按住时变长变实（与 bridge 统一工作区的左缘把手同一个样子） */
+  @media (pointer: coarse) {
+    .splitter {
+      width: 24px;
+      margin: 0 -12px;
+    }
+    .splitter::before {
+      content: "";
+      position: absolute;
+      z-index: 1;
+      left: 50%;
+      top: 50%;
+      width: 4px;
+      height: 40px;
+      margin: -20px 0 0 -2px;
+      border-radius: 2px;
+      background: color-mix(in srgb, var(--text3) 45%, transparent);
+      transition:
+        height var(--t-fast) var(--ease),
+        margin var(--t-fast) var(--ease),
+        background-color var(--t-fast) var(--ease);
+    }
+    .splitter::after {
+      left: 11.5px;
+    }
+    .splitting .splitter::after {
+      left: 11px;
+    }
+    .splitting .splitter::before {
+      height: 56px;
+      margin-top: -28px;
+      background: var(--accent);
+    }
+  }
   .pv-col {
     position: relative;
     z-index: 1;
     flex: none;
     min-width: 0;
+  }
+  .pv-col.maxed {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 4;
+    background: var(--bg);
+  }
+  .splitter.off {
+    display: none;
+  }
+  .no-dock {
+    margin: 0;
+    padding: 32px 24px;
+    color: var(--text3);
+    font-size: var(--fs-md);
+    line-height: 1.6;
+    text-align: center;
   }
 
   /* 抽屉 */

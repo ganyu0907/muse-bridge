@@ -12,7 +12,11 @@ export type StopReason = "end" | "tool_use" | "length" | "refusal";
 // arguments stream in character by character. Only text/thinking stream.
 export type StreamEvent =
   | { e: "text_delta"; text: string }
-  | { e: "thinking_delta"; text: string; signature?: string }
+  // 思考按块收：index = provider 那边的内容块下标（换了下标就是新的一块；Anthropic 一轮里可以有好几块，各带各的签名，
+  // 回传时要逐块、按原顺序）。signature 封住当前这一块；redacted = Anthropic 的 redacted_thinking（加密原文，整块原样回传）。
+  // wire = 这段思考在 OpenAI 兼容流里出自哪个字段（只标 reasoning_content：认不出的型号据此决定回不回传）。
+  // details = 这一块里 OpenRouter 的 reasoning_details 分片（原样；text 可以为空，加密条目只有 data）。
+  | { e: "thinking_delta"; text: string; signature?: string; redacted?: string; index?: number; wire?: "reasoning_content"; details?: Record<string, unknown>[] }
   // U3（X38、#52）：模型开始写一个工具调用（适配器一知道工具名就发）；之后按时间节流报「参数已经写了多少字」。
   // 模型花两三分钟生成一个大文件的 Write 参数时，活动行以前一直停在上一个工具的动词上。Gemini 整块返回，不发。
   | { e: "tool_call_begin"; id: string; name: string; chars: number }
@@ -143,7 +147,7 @@ export type AgentEvent =
   | { e: "plan_resolved"; id: string; approved: boolean; note?: string; handoff?: boolean; by?: DecidedBy }
   // The session's permission mode changed at runtime (plan approved → auto), so
   // every attached device can update its mode indicator.
-  | { e: "mode"; permissionMode: "auto" | "read-only" | "plan" }
+  | { e: "mode"; permissionMode: "auto" | "read-only" | "plan" | "bypass" }
   | {
       e: "tool_end";
       id: string;
@@ -173,6 +177,8 @@ export type AgentEvent =
       usedTokens: number;
       limitTokens: number;
       compacted: boolean;
+      // 这个会话的提示缓存多久变冷（毫秒；没有 = 不知道 / 不会过期）：前端「缓存冷了」提示按它算（11-14）
+      cacheTtlMs?: number;
       retry?: number;
       retryInMs?: number;
       retryClass?: string;
@@ -185,9 +191,15 @@ export type AgentEvent =
   // open directly; absent when PV_PUBLIC_DOMAIN isn't configured.
   | { e: "preview"; url: string; frameUrl: string; port: number; serviceId: string; publicUrl?: string }
   | { e: "preview_closed"; serviceId: string }
-  // The agent's shared browser moved somewhere — the frontend opens/updates the
+  // This session's browser moved somewhere — the frontend opens/updates the
   // live Browser pane (screencast) on this.
   | { e: "browser"; url: string; edge?: boolean } // edge = 动的是用户自己的 Edge/Chrome（经扩展），不是内置浏览器——前端别为它展开浏览器面板
+  // ── 工作区协同（tools/workspace.ts、tools/terminal.ts；前端在 web/src/lib/workspace-collab.svelte.ts）──
+  // preview = 把工作空间里的文件弹到用户眼前（path 相对工作空间）；draft = 请用户端交回编辑器里未保存的草稿（POST /api/ui/answer）。
+  // 重连会重放：前端按 id 去重、at 超过 60 秒的不执行；client = 只让这一端应答。
+  | { e: "workspace"; op: "preview" | "draft"; id: string; at: number; path?: string; ws?: string; client?: string }
+  // agent 动了工作区里那个共享终端：前台宽屏展开终端面板，否则标签上亮小点
+  | { e: "terminal"; action: string; at: number }
   // A headless screenshot of the preview, optionally with a multimodal model's
   // text verdict. Pushed by the Preview tool's screenshot action so the user can
   // see what the agent "looked at".
@@ -219,13 +231,19 @@ export type AgentEvent =
   | { e: "steer_queued"; text: string; id?: string }
   | { e: "steer_applied"; text: string; id?: string }
   // M3（#27、#45）：run 结束时还没送进模型的插话——退回客户端放回输入框，不留到下一轮。
-  | { e: "steer_returned"; texts: string[]; ids?: string[] }
+  | { e: "steer_returned"; texts: string[]; ids?: string[]; reason?: string } // reason：被 UserPromptSubmit hook 拦下时的原因
   // U2（X36 第二步）：还没送达的插话被撤回了（任一设备在待送达托盘上撤的）——各设备把它从托盘里拿掉
   | { e: "steer_withdrawn"; id: string }
   // E3：用户用 /技能名（或 /包名）点了技能，正文已经跟在这条消息 / 插话后面进了对话（界面上是一行提示）
   | { e: "skill_loaded"; name: string; via: "slash"; pkg?: boolean }
   // 适配器层的提示，原样转给前端在时间线上写一行（见 StreamEvent 同名事件）
   | { e: "notice"; code: "fast_fallback"; cooldownMs: number }
+  // 会话层的提示：工作区太大，这个会话的检查点从这一轮起只备份编辑工具改过的文件（Bash 的改动回滚不了）
+  | { e: "notice"; code: "checkpoint_touched" }
+  // 会话协作（session-family.ts）：这一轮跑着时别的会话发来的消息已在回合边界注入（kind 同 Msg.kind；界面上画成会话消息卡）
+  | { e: "session_message"; kind: string; text: string }
+  // 会话协作：StartSession 开出了一个子会话（工具行据此直接链过去；child 是新会话 id，agent 是它在哪边）
+  | { e: "family_link"; parent: string; child: string; title: string; name: string; agent?: "dimensio" | "claude"; toolId?: string }
   // N45：这一轮开跑时自动召回了哪些（标题、类别、理由，不含正文）——挂在本轮用户消息下（界面上「召回 N 条」）
   | { e: "recall"; items: RecallRef[] }
   // ── Sub-agents / workflows (visibility into delegated work) ──────────────
@@ -249,6 +267,8 @@ export type AgentEvent =
       // Server clock at launch — a reconnecting client replays this event late,
       // so the task panel's timers must not use the receive time.
       startedAt?: number;
+      // 后台跑的：发起它的那次 Agent 调用早已返回，卡片的「在跑」不看工具行
+      background?: boolean;
     }
   // One of the sub-agent's OWN loop events (text_delta / tool_start / tool_end /
   // usage / done / error …), wrapped so it can never be mistaken for the main

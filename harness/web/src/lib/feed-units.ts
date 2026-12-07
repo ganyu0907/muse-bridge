@@ -17,6 +17,8 @@
 // 照原样展开；卡片回执、报错、提示、截图与这一轮最后一段回答照常显示。
 import type { Item, RunTiming, ToolItem } from "./timeline-types.ts";
 import { t, tc } from "./i18n.ts";
+import { isHiddenToolItem, isWidgetItem } from "./widget-tools.ts";
+import { anyPath, canonicalArgs } from "./tool-args.ts"; // 参数名的别家写法（file_path / filePath……）
 
 // 只读探索：只看不改的工具（LocalPCInspect 是 DeviceInspect 的旧名，留着给老会话的历史）
 export const EXPLORE_TOOLS = new Set([
@@ -33,7 +35,8 @@ export type FeedUnit =
 
 const isExplore = (it: Item) => it.kind === "thinking" || (it.kind === "tool" && EXPLORE_TOOLS.has((it as ToolItem).name));
 const isAgent = (it: Item | undefined): it is ToolItem => it?.kind === "tool" && (it as ToolItem).name === "Agent";
-const isStep = (it: Item) => it.kind === "thinking" || (it.kind === "tool" && (it as ToolItem).name !== "Workflow" && !isAgent(it));
+// 内嵌图表（ShowWidget）是回答的一部分：不进工具组（下一行的 !isWidgetItem），轮次折叠时也照常显示（planFold）
+const isStep = (it: Item) => it.kind === "thinking" || (it.kind === "tool" && (it as ToolItem).name !== "Workflow" && !isAgent(it) && !isWidgetItem(it));
 
 // 工具组：tl[from, to) 里连续的只读探索（含穿插的思考）≥2 次工具且段长 ≥3 才收成组卡；
 // 精简模式：连续的工具 / 思考（Workflow、Agent 除外）≥2 次工具就收
@@ -96,7 +99,7 @@ export function planFold(tl: Item[], from: number, to: number): FoldPlan | null 
   for (let i = from; i < to; i++) {
     const it = tl[i];
     if (i === lastText) continue;
-    if (it.kind === "tool") {
+    if (it.kind === "tool" && !isWidgetItem(it)) {
       tools++;
       if (!firstTool) firstTool = it.id;
       folded.add(i);
@@ -116,11 +119,13 @@ export function planFold(tl: Item[], from: number, to: number): FoldPlan | null 
 }
 
 export function feedUnits(tl: Item[], running: boolean, openFolds: Record<string, boolean> = {}, compact = false): FeedUnit[] {
+  // 画图前读指南（WidgetGuide）对用户是内部步骤：不上对话流
+  if (tl.some(isHiddenToolItem)) tl = tl.filter((it) => !isHiddenToolItem(it));
   const out: FeedUnit[] = [];
   // 轮次边界：用户自己发的消息（运行中插话不算）
   const cuts = [0];
   tl.forEach((it, i) => {
-    if (i > 0 && it.kind === "user" && !it.steer) cuts.push(i);
+    if (i > 0 && ((it.kind === "user" && !it.steer) || (it.kind === "session" && it.turn))) cuts.push(i); // 会话间唤醒开的一轮也是一轮
   });
   cuts.push(tl.length);
   for (let s = 0; s + 1 < cuts.length; s++) {
@@ -163,4 +168,34 @@ function dur(ms: number): string {
   if (m < 60) return s % 60 ? t("{m} 分 {s} 秒", { m, s: s % 60 }) : t("{n} 分", { n: m });
   const h = Math.floor(m / 60);
   return m % 60 ? t("{h} 小时 {m} 分", { h, m: m % 60 }) : tc("dimensio", "{n} 小时", { n: h });
+}
+
+// ── 精简模式工具组的内部：同一文件连续的读 / 写 / 改并成一个 run（官方 /code 页 hF 同款）────────────────
+// 「连续」只看紧挨着的工具：中间夹着一段思考就断开（思考在组里是自己的一行）。组里只剩 1 个 run 时不套组头，
+// 直接摆那一行（ToolGroup 判）——分段读同一个文件三次就是一行「读取了 a.ts (1–200, 201–400, 401–600)」。
+export type GroupEntry = { run: false; key: string; item: Item } | { run: true; key: string; tools: ToolItem[] };
+
+const RUN_TOOLS = new Set(["Read", "Write", "Edit"]);
+function runKey(it: Item): string | null {
+  if (it.kind !== "tool" || !RUN_TOOLS.has(it.name)) return null;
+  const p = anyPath(canonicalArgs(it.name, it.args));
+  return p ? `${it.name} ${p}` : null;
+}
+
+export function groupEntries(items: Item[]): GroupEntry[] {
+  const out: GroupEntry[] = [];
+  let prev: string | null = null;
+  items.forEach((it, i) => {
+    if (it.kind !== "tool") {
+      out.push({ run: false, key: `k:${i}`, item: it });
+      prev = null;
+      return;
+    }
+    const k = runKey(it);
+    const last = out[out.length - 1];
+    if (k && k === prev && last?.run) last.tools.push(it);
+    else out.push({ run: true, key: `r:${it.id || i}`, tools: [it] });
+    prev = k;
+  });
+  return out;
 }

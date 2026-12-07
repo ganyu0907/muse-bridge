@@ -6,6 +6,7 @@
   import Mark from "./Mark.svelte";
   import Icon from "../ui/Icon.svelte";
   import { isCustomVendor, vendorInfo } from "../../lib/state.svelte.ts";
+  import { brandLibReady, brandMask, brandSvg } from "../../lib/brand-logos.svelte.ts";
   // Official favicon, vendored from https://mimo.mi.com/favicon.png (2026-09-21).
   import mimoLogo from "../../assets/mimo.png";
   import { t } from "../../lib/i18n.ts";
@@ -20,6 +21,10 @@
   // 「已删除」是 vendorInfo 给的占位公司名（这里只拿来比较）；vendorInfo 用 t() 出这个值，英文界面下比较的是译文
   const deleted = (c: string) => c === "已删除" || c === t("已删除"); // i18n-ignore
   const initial = $derived(custom && !deleted(custom.company) ? (Array.from(custom.name.trim())[0] ?? "").toUpperCase() : "");
+  // 收录过的提供商画它的品牌标（和 bridge 模型中心同一份图）；单色场合（会话列表小标）用同一枚标当遮罩、填 currentColor，
+  // 形状与模型中心一致、颜色跟着周围的字走。图库还没到时先空着（不先画首字再跳），没收录的才画首字
+  const brand = $derived(custom && !deleted(custom.company) ? brandSvg(custom.logo) : "");
+  const waiting = $derived(Boolean(custom?.logo) && !brand && !brandLibReady());
 </script>
 
 <span class="vlogo" style="width:{size}px;height:{size}px" aria-hidden="true">
@@ -92,7 +97,14 @@
       {/if}
     </svg>
   {:else if custom}
-    {#if initial}
+    {#if brand && mono}
+      <span class="brand-mask" style:mask-image={brandMask(brand)} style:-webkit-mask-image={brandMask(brand)}></span>
+    {:else if brand}
+      <!-- 图库里的静态 SVG（生成物），不含任何外来内容 -->
+      <span class="brand">{@html brand}</span>
+    {:else if waiting}
+      <span class="brand"></span>
+    {:else if initial}
       <svg viewBox="0 0 24 24" width={size} height={size} class="mono-glyph" class:mono>
         {#if mono}
           <rect x="2.4" y="2.4" width="19.2" height="19.2" rx="5" fill="none" stroke="currentColor" stroke-width="1.7" />
@@ -104,15 +116,6 @@
     {:else}
       <Icon name="plug" size={Math.round(size * 0.86)} />
     {/if}
-  {:else if skin === "local"}
-    <!-- 本机：机箱轮廓 + 中心一块自己的硅 -->
-    <svg viewBox="0 0 24 24" width={size} height={size}>
-      <rect x="4.2" y="4.2" width="15.6" height="15.6" rx="2.4" fill="none" stroke={tint("local")} stroke-width="1.6" />
-      <rect x="9.4" y="9.4" width="5.2" height="5.2" rx="1" fill={tint("local")} />
-      <g stroke={tint("local")} stroke-width="1.4" stroke-linecap="round" opacity="0.75">
-        <path d="M9 1.9v2.3M15 1.9v2.3M9 19.8v2.3M15 19.8v2.3M1.9 9h2.3M1.9 15h2.3M19.8 9h2.3M19.8 15h2.3" />
-      </g>
-    </svg>
   {:else}
     <Mark {size} />
   {/if}
@@ -127,6 +130,29 @@
   }
   .vlogo svg {
     display: block;
+  }
+  .brand {
+    display: block;
+    width: 100%;
+    height: 100%;
+    color: var(--text);
+  }
+  .brand :global(svg) {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  .brand-mask {
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: currentColor;
+    mask-size: contain;
+    mask-repeat: no-repeat;
+    mask-position: center;
+    -webkit-mask-size: contain;
+    -webkit-mask-repeat: no-repeat;
+    -webkit-mask-position: center;
   }
   .mono-glyph text {
     font-family: var(--font-ui);

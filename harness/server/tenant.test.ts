@@ -52,6 +52,24 @@ test("租户：访问范围锁死 workspace，配置接口不许切整机", () =
   } finally { restore(); }
 });
 
+test("租户：bypass 全权档不许用——配置接口拒、沙箱也不当真生效", () => {
+  tenantEnv();
+  try {
+    // config 校验：租户切 bypass 直接 400
+    assert.throws(() => resolveConfig(getConfig(), { permissionMode: "bypass" }), /not available/);
+    // auto / read-only / plan 照常
+    assert.equal(resolveConfig(getConfig(), { permissionMode: "read-only" }).permissionMode, "read-only");
+    // 防御性兜底：即便 access 被设成 bypass，租户实例里 bypassing 也为 false（沙箱仍按工作区 + 密钥守卫判）
+    assert.equal(new Sandbox(alice, "bypass").bypassing, false);
+  } finally { restore(); }
+});
+
+test("非租户：bypass 全权档可用，沙箱 bypassing 生效", () => {
+  restore(); // 确保不在租户模式
+  assert.equal(resolveConfig(getConfig(), { permissionMode: "bypass" }).permissionMode, "bypass");
+  assert.equal(new Sandbox(alice, "bypass").bypassing, true);
+});
+
 test("租户：工作区只能落在自己的文件夹里", () => {
   tenantEnv();
   try {
@@ -88,12 +106,11 @@ test("租户：禁区（别人的目录、bridge 数据根）文件工具与命�
   } finally { restore(); }
 });
 
-test("租户：设备工具不进禁用名单（bridge 给的是按人令牌，见 device-tools.test）；没有命令行的再关 Bash / Preview；本机模型 provider 关掉", () => {
+test("租户：设备工具不进禁用名单（bridge 给的是按人令牌，见 device-tools.test）；没有命令行的再关 Bash / Preview", () => {
   tenantEnv(true);
   try {
     assert.ok(!disabledTools().has("DeviceInspect") && !disabledTools().has("DeviceAct"));
     assert.ok(!disabledTools().has("Bash"));
-    assert.ok(disabledProviders().has("local"));
     const names = toolDefs().map((t) => t.name);
     assert.ok(!names.includes("DeviceAct"), "没接上设备通道就不出现");
     assert.ok(names.includes("Bash"));
@@ -103,7 +120,8 @@ test("租户：设备工具不进禁用名单（bridge 给的是按人令牌，�
     assert.ok(disabledTools().has("Bash") && disabledTools().has("Preview"));
     const names = toolDefs().map((t) => t.name);
     assert.ok(!names.includes("Bash") && !names.includes("Preview"));
-    assert.throws(() => resolveConfig(getConfig(), { provider: "local" as any }), /not available/);
+    // 以前内置的本机厂商（12-04 起是插件服务卡，成员只在插件勾了「成员也能用」时看得到）：没有接管它的插件就报怎么装
+    assert.throws(() => resolveConfig(getConfig(), { provider: "local" as any }), /本机模型改成了插件/);
   } finally { restore(); }
 });
 

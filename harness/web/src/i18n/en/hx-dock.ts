@@ -9,10 +9,15 @@ export default {
   "工作区": "Side panel",
   "收起工作区": "Hide side panel",
   "工作区工具": "Side panel tools",
+  // 宽屏的卡片：标题行的放大 / 关闭、卡间缝
+  "放大": "Expand",
+  "还原": "Restore",
+  "放大铺满工作区": "Fill the side panel",
+  "关闭{name}": "Close {name}",
+  "拖拽调整上下两张的高度（双击等分）": "Drag to resize the cards above and below (double-click to even them out)",
   "{label}（{kbd}）": "{label} ({kbd})",
   "工作空间加载中…": "Loading workspace…",
-  "文件视图由 bridge 宿主提供；独立运行模式请直接用系统文件管理器打开工作空间":
-    "The file view comes from The Bridge. When dimensio runs standalone, open the workspace in your system’s file manager.",
+  "工作区由 bridge 宿主提供；独立运行模式没有工作区": "The side panel comes from The Bridge. dimensio has none when it runs standalone.",
 
   // —— 任务面板 ——
   "返回任务列表": "Back to tasks",
@@ -188,6 +193,13 @@ export default {
     "Your app is running. Open it with “Preview” at the top right, or enter a URL above.",
   "在上方输入地址开始浏览，或等 agent 使用浏览器时自动出现":
     "Enter a URL above to start browsing, or wait for an agent to use the browser.",
+  "隔离存储": "Isolated storage",
+  "隔离": "Isolated",
+  "隔离存储：这个对话的登录态与网站数据不和别的对话共用，关掉浏览器即清空":
+    "Isolated storage: this chat’s sign-ins and site data aren’t shared with other chats and are cleared when the browser closes",
+  "这个对话的登录态与网站数据单独存放，关掉浏览器即清空": "This chat keeps its own sign-ins and site data, cleared when the browser closes",
+  "开启后，这个对话不和别的对话共用登录态与网站数据": "When on, this chat doesn’t share sign-ins or site data with other chats",
+  "隔离存储没有切换成功": "Couldn’t switch isolated storage",
   "连接直播中…": "Connecting to live view…",
 
   // —— 终端 ——

@@ -36,7 +36,6 @@ export const KEEP = [
 // 公开版里有、Muse 不带的（相对导出树根）
 export const DROP = [
   'client/',                      // bridge 的 Windows 客户端源码：客户端由 bridge 发布，Muse 只做服务端
-  'modules/codex/',               // Bridge 公开版现已提供 Codex；Muse 仍保留自己的 agent 范围声明
   'android/',                     // bridge 的离线 apk 工程：Muse 直接用 bridge 发的 apk（发版时从 bridge 公开 Release 取），不自己编
   'docker/', 'Dockerfile', 'docker-compose.yml', 'build-apk.ps1',
   'scripts/public/',              // bridge 公开仓自己的素材闸门与 CI 用件（扫描规则里有邮箱域名等字样，Muse 的隐私自检会误报）
@@ -88,7 +87,9 @@ for (const r of [...toAdd, ...toChange]) {
   cpSync(path.join(FROM, r), dst);
   if (r === VISUAL_INVENTORY) {
     const inventory = JSON.parse(readFileSync(dst, 'utf8'));
-    inventory.files = Object.fromEntries(Object.entries(inventory.files).filter(([file]) => file.startsWith('frontend-assets/')));
+    // 只留 Muse 带着的文件：按上面的 DROP 剔（client/ 的桌面字体不带），不写死目录名——bridge 11-13 起视觉资源
+    // 从 frontend-assets/ 挪到了 web/src/visuals/、web/public/chatgpt/，以后再挪也照样对。
+    inventory.files = Object.fromEntries(Object.entries(inventory.files).filter(([file]) => !matches(file, DROP)));
     writeFileSync(dst, JSON.stringify(inventory, null, 2) + '\n');
   }
 }

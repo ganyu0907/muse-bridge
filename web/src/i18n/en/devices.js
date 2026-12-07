@@ -27,7 +27,7 @@ export default {
   // —— 终端面板：开在服务器还是我的电脑 ——
   '终端开在哪台机器上': 'Where the terminal runs',
   '服务器': 'Server',
-  '工作空间，Claude 的命令也在这里跑': 'Workspace — where Claude runs commands too',
+  '工作空间，agent 的命令也在这里跑': 'Workspace — where the agent runs commands too',
   '我的电脑': 'My computer',
   '离线': 'Offline',
   '正在连接「{name}」上的终端…': 'Connecting to the terminal on “{name}”…',
@@ -86,4 +86,11 @@ export default {
   '服务器地址 {origin}': 'Server address {origin}',
   '本机 设备 观察 操作 权限 档位 agent': 'computer device view control permission level agent',
   '端口 转发 dev server 预览 本机模型': 'port forward dev server preview local model',
+  '浏览器扩展 Web Bridge': 'Web Bridge browser extension',
+  '浏览器 扩展 插件 Edge Chrome 安装': 'browser extension plugin Edge Chrome install',
+  '已连接：{names}': 'Connected: {names}',
+  '装进你的 Edge / Chrome，Claude 就能用你已登录的网站': 'Add it to your Edge / Chrome so Claude can use the sites you’re signed in to',
+  '再装一个浏览器…': 'Add to another browser…',
+  '装到浏览器…': 'Add to browser…',
+  '这台电脑已被吊销，请退出后重新登录一次': 'This computer was revoked. Sign out and sign in again to reconnect it.',
 };

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { WIDE_MQ } from "../../lib/breakpoints.ts";
   // 面板：手机（<700px）= 底部抽屉，把手 / 标题行可以往下拖着关（按位移或甩的速度判定），弹簧滑入；
   //       桌面 = 居中对话框，轻微浮起 + 放大进场。
   // 共同：遮罩点一下关、Esc / 返回键关（浮层栈）、挂载期间让桌面壳原生浏览器视图退下、正文单独滚动、
@@ -39,7 +40,7 @@
     actions?: Snippet;
   } = $props();
 
-  const mq = matchMedia("(min-width: 700px)");
+  const mq = matchMedia(WIDE_MQ);
   let wide = $state(mq.matches);
   let panel: HTMLDivElement | undefined = $state();
   let head: HTMLDivElement | undefined = $state();
@@ -93,7 +94,8 @@
   <!-- in: / out: 分开写：transition: 指令传给过渡函数的 direction 是 "both"，分不出进退场 -->
   <div
     bind:this={panel}
-    class="panel {size}"
+    class="panel sz-{size}"
+    class:hx-glass={true}
     class:tall
     role="dialog"
     aria-modal="true"
@@ -157,23 +159,30 @@
   .panel.tall {
     height: calc(100dvh - 40px - var(--sat, 0px));
   }
+  /* 电脑：居中的玻璃对话框（与弹层同一种材质，透得少一些：内容多、要读） */
   .wide .panel {
     width: min(560px, 100%);
     max-height: min(760px, 100%);
-    border-radius: 20px;
+    border-radius: 24px;
+    background: var(--glass-strong);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
     box-shadow:
-      0 0 0 1px var(--border),
-      var(--shadow-3);
+      inset 0 0 0 0.5px var(--glass-rim),
+      inset 0 1px 0 var(--glass-rim),
+      var(--glass-shadow);
     transition: none;
     touch-action: auto;
   }
-  .wide .panel.sm {
+  /* 尺寸类带 sz- 前缀：嵌进 bridge 时裸 .lg 会撞上宿主全局的液态玻璃类（.lg::after 斜向镜面高光），
+     裸 .md 会被正文 markdown 的 .hxroot .md p 清掉段落外边距 */
+  .wide .panel.sz-sm {
     width: min(420px, 100%);
   }
-  .wide .panel.lg {
+  .wide .panel.sz-lg {
     width: min(720px, 100%);
   }
-  .wide .panel.xl {
+  .wide .panel.sz-xl {
     width: min(880px, 100%);
   }
   .wide .panel.tall {
@@ -263,5 +272,37 @@
   }
   .wide .foot {
     padding: 14px 20px;
+  }
+
+  /* 触屏的底部面板 = iOS 的浮起玻璃面板：四周内缩 6、大圆角、半透明的纸 + 背后磨砂 + 边缘受光细线；
+     底部安全区由外边距让出（面板本身浮在手势条上方）。里面的分组列表换成玻璃上的白卡（ui/Group）。 */
+  @media (pointer: coarse) {
+    .overlay:not(.wide) {
+      padding: 0 6px calc(6px + var(--sab, 0px));
+    }
+    .overlay:not(.wide) .panel {
+      max-height: calc(100dvh - 46px - var(--sat, 0px) - var(--sab, 0px));
+      border-radius: 34px;
+      background: var(--glass-strong);
+      -webkit-backdrop-filter: var(--glass-blur);
+      backdrop-filter: var(--glass-blur);
+      box-shadow:
+        inset 0 0 0 0.5px var(--glass-rim),
+        inset 0 1px 0 var(--glass-rim),
+        var(--glass-shadow);
+    }
+    .overlay:not(.wide) .panel.tall {
+      height: calc(100dvh - 46px - var(--sat, 0px) - var(--sab, 0px));
+    }
+    .overlay:not(.wide) .content {
+      padding-bottom: 22px;
+    }
+    .overlay:not(.wide) .foot {
+      padding-bottom: 14px;
+      border-top-color: color-mix(in srgb, var(--text) 8%, transparent);
+    }
+    .overlay:not(.wide) .head {
+      padding-top: 20px;
+    }
   }
 </style>

@@ -18,8 +18,9 @@ import { repairToolPairing } from "./pairing.ts";
 import { PrefixAudit, type RewriteKind } from "./prefix-audit.ts";
 import { messageKind, skillLoadedIn } from "./injections.ts";
 import { worldBaseline, worldDelta, worldTokens, type WorldSection, type WorldTokens, type WorldValues } from "./world-state.ts";
-import { DEFAULT_MEDIA_BUDGET, planRetirement, retiredText, type MediaItem } from "./media-budget.ts";
+import { DEFAULT_MEDIA_BUDGET, fitImageBytes, planRetirement, retiredText, type MediaItem } from "./media-budget.ts";
 import { LoopGuard } from "./loop-guard.ts";
+import { defaultProfile, profileProviderExtras, type ModelProfile } from "./profile.ts";
 
 // Image, video and audio share the asset/data/url shape, so they share one store.
 type MediaBlock = Extract<Block, { t: "image" } | { t: "video" } | { t: "audio" }>;
@@ -74,6 +75,9 @@ export interface AgentStateInit {
   // D5：这台机器有没有浏览器可用（主会话 = 建会话时 Browser 工具注册了没有；子 agent 自己没有 Browser，跟父会话）。
   // false = playbook 网页章给 curl 版、桌面 / 安卓章不给。不给 = 有（测试与旧调用方照旧）。
   browser?: boolean;
+  // 模型档案（agent/profile.ts）：按家族调的提示词 / 工具 / 请求 / loop 阈值。会话、子 agent 按实际型号解析好传进来；
+  // 不给 = 默认档案（lean，见 profile.ts defaultProfile）。
+  profile?: ModelProfile;
 }
 
 export interface AssistantParts {
@@ -81,6 +85,8 @@ export interface AssistantParts {
   thinkingText: string;
   thinkingSig?: string;
   calls: { id: string; name: string; args: Record<string, unknown>; meta?: Record<string, unknown> }[];
+  // 按产出顺序排好的内容块（思考逐块、与正文和工具调用交错）。给了就照它落转录，text / thinkingText 只作摘要用
+  blocks?: Block[];
 }
 
 // A pure social acknowledgement cannot add durable project knowledge. Keep
@@ -157,11 +163,18 @@ export class AgentState {
   // 重建点），返回新 system 与它各节的值。子 agent / 测试不挂就什么都不做。
   systemWorld: WorldTokens = {};
   worldSource?: (runStart: boolean) => WorldValues;
-  worldDescribe?: (section: WorldSection, value: string, was: string | undefined) => string;
+  worldDescribe?: (section: WorldSection, value: string, was: string | undefined, wasToken?: string) => string;
   rebuildSystem?: () => { system: string; world: WorldValues };
   private readonly resolveImageAsset?: (assetId: string) => string;
   private readonly storeImageAsset?: (block: MediaBlock) => MediaBlock;
   readonly compactionArchive?: CompactionArchive;
+  // 刚换到窗口更小的型号、上下文已经装不下：下一次压缩的摘要交给换之前的型号写（它装得下、也更清楚这段对话），
+  // 压完就清掉（对齐 Claude Code 2.1.301）。session.ts rebindModel 设。
+  switchSummarizer?: ProviderAdapter;
+  // 上面那个摘要器所属型号的档案（摘要旁路的思考 / 输出上限按它取）；没给就用本会话的
+  switchSummarizerProfile?: ModelProfile;
+  // 模型档案：loop 各处现读（重复熔断、追问次数、续写次数、并行上限……）。同一份 state 里不变，换型号换的是整份 state。
+  readonly profile: ModelProfile;
 
   messages: Msg[] = [];
   todos: TodoItem[] = [];
@@ -183,7 +196,26 @@ export class AgentState {
     return sid;
   }
   hasSteer(): boolean {
-    return this.steerQueue.length > 0;
+    return this.steerQueue.length > 0 || this.familyQueue.length > 0;
+  }
+  // 会话协作（session-family.ts）：别的会话发来的消息在这一轮跑着时排在这里，loop 在两步之间与插话一起注入——
+  // 注入成 harness 消息（kind 是 injections.ts 里的 session-message / side-sessions-event），不是「用户在运行中插话」。
+  // 这一轮收尾时还没注入的由 session-family.ts 收回收件箱，下一轮照样送到。
+  private familyQueue: { text: string; kind: string }[] = [];
+  queueFamily(text: string, kind: string): void {
+    if (text.trim()) this.familyQueue.push({ text, kind });
+  }
+  takeFamily(): { text: string; kind: string }[] {
+    if (!this.familyQueue.length) return [];
+    const out = this.familyQueue;
+    this.familyQueue = [];
+    return out;
+  }
+  // 只取某一类还没注入的（后台任务通知收尾时由 job-notify.ts 自己收回，不进会话协作的收件箱）
+  takeFamilyKind(kind: string): string[] {
+    const mine = this.familyQueue.filter((f) => f.kind === kind);
+    if (mine.length) this.familyQueue = this.familyQueue.filter((f) => f.kind !== kind);
+    return mine.map((f) => f.text);
   }
   // U2（X36 第二步）：还没注入的插话可以撤回——在队列里就拿掉（返回原话）；已经注入了（或根本没有）返回 null
   withdrawSteer(id: string): string | null {
@@ -329,7 +361,7 @@ export class AgentState {
   budgetNudged = false;
   budgetExhausted = false;
   // R15：分级重复熔断（每次新的用户消息重置）；loopGuardStopped = 这次的「收尾轮」是熔断触发的，不是预算
-  loopGuard = new LoopGuard();
+  loopGuard: LoopGuard; // 构造函数里按档案的阈值建
   loopGuardStopped = false;
   // P6（X17、N16）：本 run 的拒绝台账；连续几次没被批准（用户拒绝 / 没人在场）；到 3 次就收尾——denialsStopped
   // = 这次的收尾轮是连续拒绝触发的。都随每条新的用户消息清零。
@@ -374,16 +406,24 @@ export class AgentState {
     this.compactionArchive = init.compactionArchive;
     this.memoryAuditRequired = init.memoryAuditRequired ?? true;
     this.browser = init.browser !== false;
+    this.profile = init.profile ?? defaultProfile();
+    this.loopGuard = new LoopGuard(this.profile.loop.guard);
     this.memoryAuditCompleted = !this.memoryAuditRequired;
     this.preCompactAuditPassed = !this.memoryAuditRequired;
     // C5：Skill 同名不重复注入——正文此刻还在转录里（加载过、没被整段压缩掉）就只提示「上面已有」
     this.ctx.skillLoaded ??= (name) => skillLoadedIn(this.messages, name);
     // K9（X55）：本会话读过外部内容没有（loop 在网页类工具 / 读过网页的子 agent 返回后置位；随会话落盘）
     this.ctx.externalContent ??= () => this.externalContentSeen;
+    // Bash 的当前目录：每个 AgentState（主会话、每个子 agent）一份，逐次调用的上下文经原型共用
+    this.ctx.shell ??= {};
   }
 
   // K9（X55）：本会话读过外部内容（网页、搜索结果、浏览器页面，或子 agent 读过）。只会从 false 变 true。
   externalContentSeen = false;
+
+  // 延迟加载的工具里，这个会话已经拿到过完整说明的（ToolSearch 取过、或调用时随结果附上过）。随会话落盘，压缩后不丢；
+  // 旧记录没有这一项时由 loop 退回到从转录里现推（deferred-tools.ts deferredLoaded）。
+  loadedTools = new Set<string>();
 
   // R5：出口配对修复的累计次数（诊断用；转录本身是坏的时，每轮都会修一次）。
   pairingRepairs = 0;
@@ -436,12 +476,107 @@ export class AgentState {
     if (this.ephemeralTail) {
       messages = [...messages, { role: "user", origin: "harness", kind: "todo", content: [{ t: "text", text: this.ephemeralTail }] }];
     }
+    // 档案的 providerExtras 经 hints 并进请求体（三个适配器都合并）；空就不挂 hints，请求与接入档案前一样
+    const extras = profileProviderExtras(this.profile);
     return {
       system: this.system,
       messages,
       tools: this.tools,
       budget: this.budget,
+      ...(extras ? { hints: { providerExtras: extras } } : {}),
     };
+  }
+
+  // 单张图的上限（解码后字节）：目录 / 型号表配的，与这个会话里从「图太大」报错里读出来的（按型号记，换了型号不串），取小的。
+  // 读出来的那个不知道上游按原始字节还是 base64 算，留 26% 余量（base64 = 原始 × 4/3）。
+  private readonly learnedImageLimits = new Map<string, number>();
+  private readonly imageSizeCache = new Map<string, number>();
+
+  learnImageLimit(bytes: number, fromError = true): void {
+    const key = `${this.adapter.id}/${this.adapter.model}`;
+    const limit = Math.floor(fromError ? bytes * 0.74 : bytes);
+    const prev = this.learnedImageLimits.get(key);
+    if (limit > 0 && (prev === undefined || limit < prev)) this.learnedImageLimits.set(key, limit);
+  }
+
+  imageByteLimit(): number | undefined {
+    const configured = this.adapter.capabilities.mediaBudget?.maxImageBytes;
+    const learned = this.learnedImageLimits.get(`${this.adapter.id}/${this.adapter.model}`);
+    const limits = [configured, learned].filter((n): n is number => typeof n === "number" && n > 0);
+    return limits.length ? Math.min(...limits) : undefined;
+  }
+
+  // 最大那张图有多大（解码后字节；退役的不算）——报错里读不出上限时，按它的一半学一个上限
+  largestImageBytes(): number {
+    let max = 0;
+    this.forEachImage((block) => {
+      max = Math.max(max, this.imageBytes(block) ?? 0);
+    });
+    return max;
+  }
+
+  private forEachImage(visit: (block: Extract<Block, { t: "image" }>) => void): void {
+    const walk = (block: Block) => {
+      if (block.t === "image" && !block.retired) visit(block);
+      else if (block.t === "tool_result") block.content.forEach(walk);
+    };
+    for (const message of this.messages) message.content.forEach(walk);
+  }
+
+  private imageBytes(block: Extract<Block, { t: "image" }>): number | undefined {
+    if (block.data) return Buffer.byteLength(block.data, "base64");
+    if (!block.asset || block.url || !this.resolveImageAsset) return undefined;
+    let n = this.imageSizeCache.get(block.asset);
+    if (n === undefined) {
+      try {
+        n = Buffer.byteLength(this.resolveImageAsset(block.asset), "base64");
+      } catch {
+        return undefined; // 资产丢了：materialize 那边自己会报
+      }
+      this.imageSizeCache.set(block.asset, n);
+    }
+    return n;
+  }
+
+  // 发请求之前：转录里（含工具结果里嵌的）超过单张上限的图，压到上限以内、改写进转录（存成新资产，之后每次请求字节都一样）；
+  // 压不下来的退役成一句文字。这样已经卡在「图太大」上的会话，点「接着做」也能接着跑。没有上限就什么都不做。
+  // 返回改了几张。
+  async fitImagesToLimit(): Promise<number> {
+    const limit = this.imageByteLimit();
+    if (!limit) return 0;
+    const over: Extract<Block, { t: "image" }>[] = [];
+    this.forEachImage((block) => {
+      const n = this.imageBytes(block);
+      if (n !== undefined && n > limit) over.push(block);
+    });
+    if (!over.length) return 0;
+    for (const block of over) {
+      let fitted: Awaited<ReturnType<typeof fitImageBytes>> = null;
+      try {
+        const b64 = block.data ?? this.resolveImageAsset!(block.asset!);
+        fitted = await fitImageBytes(Buffer.from(b64, "base64"), limit);
+      } catch {
+        fitted = null;
+      }
+      if (!fitted) {
+        console.warn(`[media] image ${block.name ?? block.asset ?? "(inline)"} is over the ${limit}-byte limit of ${this.adapter.model} and could not be shrunk; retiring it`);
+        block.retired = true;
+        continue;
+      }
+      let next: Block = { t: "image", mime: fitted.mime, data: fitted.data.toString("base64"), ...(block.name ? { name: block.name } : {}) };
+      try {
+        next = this.externalizeBlocks([next])[0];
+      } catch {
+        /* 存不下资产就内联着 */
+      }
+      delete block.data;
+      delete block.asset;
+      delete block.url;
+      delete block.fullRes;
+      Object.assign(block, next);
+    }
+    this.noteRewrite("media-retire");
+    return over.length;
   }
 
   // Resolve immutable session image references only at the provider boundary.
@@ -544,7 +679,7 @@ export class AgentState {
     this.lastReactiveCompactTurn = null;
     this.budgetNudged = false;
     this.budgetExhausted = false;
-    this.loopGuard = new LoopGuard();
+    this.loopGuard = new LoopGuard(this.profile.loop.guard);
     this.loopGuardStopped = false;
     this.deniedTargets = new DeniedTargets();
     this.consecutiveDenials = 0;
@@ -762,10 +897,14 @@ export class AgentState {
   }
 
   // O8：主循环之外的一次调用（压缩摘要……）只进账本，不进主对话的 totals（那是上下文与主对话用量）
-  recordSideUsage(task: UsageTask, u: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number }): void {
+  recordSideUsage(
+    task: UsageTask,
+    u: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number },
+    by: { id: string; model: string } = this.adapter,
+  ): void {
     this.usageSink?.({
-      provider: this.adapter.id,
-      model: this.adapter.model,
+      provider: by.id,
+      model: by.model,
       task,
       input: u.inputTokens ?? 0,
       output: u.outputTokens ?? 0,
@@ -775,6 +914,10 @@ export class AgentState {
   }
 
   appendAssistant(parts: AssistantParts, internal = false): void {
+    if (parts.blocks) {
+      if (parts.blocks.length) this.messages.push({ role: "assistant", content: parts.blocks, ...(internal ? { internal: true } : {}) });
+      return;
+    }
     const content: Block[] = [];
     if (parts.thinkingText) {
       content.push({ t: "thinking", text: parts.thinkingText, signature: parts.thinkingSig });

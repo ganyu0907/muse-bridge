@@ -220,7 +220,9 @@ function wakeClock() {
 }
 
 function livePath(scope, leaf) {
-  return scope === 'codex' ? `/api/codex/${leaf}` : `/api/${leaf}`;
+  if (scope === 'codex') return `/api/codex/${leaf}`;
+  if (scope === 'agy') return `/api/agy/${leaf}`;
+  return `/api/${leaf}`;
 }
 
 async function fetchActive(signal, scope) {
@@ -253,6 +255,7 @@ async function openAttach(signal, scope, session) {
 function activeRuns(a) {
   if (!a) return [];
   if (Array.isArray(a.runs)) return a.runs;
+  if (Array.isArray(a.activeSessions)) return a.activeSessions;
   return a.active ? [a] : [];
 }
 
@@ -296,6 +299,17 @@ export function startChat(params, handlers, opts) {
         w.release();
         if (handlers.onError) handlers.onError(Object.assign(new Error(msg || 'chat HTTP 409'), { status: 409 }));
         return;
+      }
+      // 服务端开跑前就拒了、且带 JSON 原因（{error}）的（Codex 项目文件夹没了、选号失败、扩展 agent 未授权……）：
+      // 这一轮根本没起来，重连 /active 也挂不上——把原因原样报出去，别只剩一句「chat HTTP 404」。
+      if (!res.ok && /json/i.test(res.headers.get('content-type') || '')) {
+        let msg = '';
+        try { msg = String((await res.json())?.error || ''); } catch {}
+        if (msg) {
+          w.release();
+          if (handlers.onError) handlers.onError(Object.assign(new Error(msg), { status: res.status }));
+          return;
+        }
       }
       if (!res.ok || !res.body) throw Object.assign(new Error('chat HTTP ' + res.status), { status: res.status });
       w.touch();

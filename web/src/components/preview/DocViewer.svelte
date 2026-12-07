@@ -2,42 +2,127 @@
   // 文档查看/编辑器（亮色文档 surface，自带头部，盖在 MediaViewer 暗壳之上）。
   // Markdown 走 Obsidian 式三态：阅读（obsmd 渲染）｜编辑（Live Preview，CM6 懒加载，
   // 光标进块显源码、表格 Excel 式常驻编辑）｜源码（同一 CM 实例关装饰）。
-  // 纯文本/代码仍是 textarea 源码编辑。保存写回云端(/api/file/save)或手机本地(SAF localWrite)。
+  // 纯文本/代码走 CodeView（CM6 只读查看：行号、语法高亮、查找 Ctrl+F、跳行 Ctrl+G、换行 Alt+Z、
+  // 字号缩放；编辑从工具/菜单进）；CSV/TSV 默认 TableView 表格；JSON 默认格式化、可切原文；日志级别着色。
+  // 字节读进来自己解码（BOM → UTF-8 → GB18030/Big5/Shift_JIS 打分），副标题标编码、菜单可改编码重开；
+  // 大文件只读前 N MB（标「仅显示前 xx」、不可编辑）。保存写回云端(/api/file/save)或手机本地(SAF localWrite)。
   //   · Obsidian 风笔记补全：frontmatter「笔记属性」面板、[[双链]]/相对 md 链接查看器内跳转
   //     （导航栈，返回逐级回退）、#标签 / ==高亮== / callout、底部「反向链接 / 出链」面板
   //     （/api/file/mdlinks，云端）+ 词数统计
   //   · md 编辑态防抖自动保存（失败退草稿+限次重试）；未保存草稿按文件键存内存，误关再开自动恢复
   //     （磁盘期间被别处改过：先三方合并，合不上以磁盘为准、横幅让用户选）
   //   · 键盘避让（padding-bottom: --kb）；返回自动落盘（不可保存时才弹确认）
-  import { untrack, tick } from 'svelte';
-  import { dragOut, previewDragSrc } from '../../lib/dragOut.js';
-  import { api } from '../../lib/api.js';
-  import { localWrite, localWriteB64, hasLocalWrite, localList, localReadText, localFileUrl } from '../../lib/localfs.js';
-  import { pushBackLayer } from '../../lib/nav.js';
-  import { normalizeItem, cloudFileUrl, openPreview, preview } from '../../lib/preview.svelte.js';
-  import { nativeWorkspaceWriteText, isNativeDesktop, desktopOpenExternal, nativePathForFile, nativeLocLocalOnly } from '../../lib/nativeDesktop.js';
-  import { parseNote, renderObsMarkdown, renderPropWikilinks, noteStats, escapeHtml, escapeRegex, propKind, PROP_ICONS, MD_EXT_RE, scanFootnotes, renderFootnoteSection, lexObsBlocks, EMBED_SRC_OK } from '../../lib/obsmd.js';
-  import { findSafeCut } from '../../lib/md.js';
-  import { srcBlocks, readMapper } from '../../lib/mdanchors.js';
-  import { merge3, textHash } from '../../lib/textmerge.js';
-  import { setPreviewDetail } from '../../lib/preview.svelte.js';
+  import { untrack } from 'svelte';
+  import '../../lib/doctheme.css';   // --md-* 纸面配色令牌（亮象牙白 / 暗暖墨，跟随全站明暗；编辑态/Office/PDF 共用）
+  import { hasLocalWrite, localReadText } from '../../lib/localfs.js';
+  import { previewViewAs, setPreviewDetail } from '../../lib/preview.svelte.js';
+  import { PROP_ICONS, escapeHtml, escapeRegex, lexObsBlocks, propKind, renderPropWikilinks, scanFootnotes } from '../../lib/obsmd.js';
+  import { readMapper, srcBlocks } from '../../lib/mdanchors.js';
+  import { merge3 } from '../../lib/textmerge.js';
   import { registerDraft } from '../../lib/uiReport.js';
   import { fsChange, fsMatches } from '../../lib/fsSync.svelte.js';
   import { IS_SHARE } from '../../lib/share.js';
-  import { t, tr, locale } from '../../lib/i18n.js';
-  import { interceptAppDownload } from '../../lib/save.js';
-  import { guardSelection } from '../../lib/touchSelection.js';
-  import { edgeAutoScroll } from '../../lib/touchAutoScroll.js';
+  import { locale, t, tc } from '../../lib/i18n.js';
+  import { useViewer } from './kit/context.js';
+  import ViewerState from './kit/ViewerState.svelte';
+  import VIcon from './kit/VIcon.svelte';
+  import { fmtBytes } from './kit/actions.js';
+  import CodeView from './CodeView.svelte';
+  import TableView from './TableView.svelte';
+  import FindBar from './paged/FindBar.svelte';
+  import { SAVE_MAX, capFor, readCapped } from '../../lib/codeview/readtext.js';
+  import { ENCODINGS, decodeBytes, detectEncoding, encLabel, eolOf, isUtf8, looksText } from '../../lib/codeview/encoding.js';
+  import { looksLikeLog } from '../../lib/codeview/textutil.js';
+  import { formatJsonAsync, looksMinified } from '../../lib/codeview/jsonfmt.js';
+  import { iconKindOf, langOf } from '../../lib/fileKinds.js';
+  import { createDocSave } from './doc/docSave.svelte.js';
+  import { createDocFind } from './doc/docFind.svelte.js';
+  import { createDocLinks } from './doc/docLinks.svelte.js';
+  import { createDocAttach } from './doc/docAttach.svelte.js';
+  import { createDocRead } from './doc/docRead.svelte.js';
+  import { createDocEditor } from './doc/docEditor.svelte.js';
 
-  let { item, onClose } = $props();
+  // 纯文本 / 代码 / 日志 / JSON / CSV（非 md）走 CodeView（CM6 只读视图，编辑入口在顶栏工具与 ⋮ 菜单里，
+  // 默认不是可写 textarea）；CSV / TSV 默认表格（TableView），可切原文。读取按字节、带上限（lib/codeview/readtext.js），
+  // 编码自动识别（BOM → 严格 UTF-8 → GB18030 / Big5 / Shift_JIS 打分），副标题显示编码、⋮ 里可手动换编码重新解码；
+  // 截断显示的、超过保存上限的、服务端不认的扩展名一律只读（以前截断后再保存会把文件截短）。
+
+  // 顶栏、toast、加载 / 错误 / 不支持态交给统一查看器外框（kit/context.js）：这里向外框声明标题（栈顶那篇）、
+  // 副标题（保存状态 / 所在文件夹）、栏内自定义区（阅读 / 编辑 / 源码三段 + 文本文件的保存钮）与返回拦截
+  // （先退笔记栈、未保存先确认）。编辑器内核不动。
+  let { item } = $props();
+  const viewer = useViewer();
+  // P：本组件状态与动作的视图（getter / setter 直通这里的 $state），交给拆出去的逻辑模块（preview/doc/*.svelte.js）；
+  // 模块各自的状态与动作建好后也挂到 P 上（expose），彼此都经 P 互相够得着。模块按原来的位置创建，效果的先后不变。
+  const P = {
+    get DRAFTS() { return DRAFTS; },
+    get ENCS() { return ENCS; },
+    get RESUME() { return RESUME; },
+    get SAVEQ() { return SAVEQ; },
+    get anchor() { return anchor; }, set anchor(v) { anchor = v; },
+    get applyScroll() { return applyScroll; },
+    get applyText() { return applyText; },
+    get conflict() { return conflict; }, set conflict(v) { conflict = v; },
+    get content() { return content; }, set content(v) { content = v; },
+    get cur() { return cur; },
+    get cv() { return cv; }, set cv(v) { cv = v; },
+    get dirty() { return dirty; },
+    get docScrollEl() { return docScrollEl; }, set docScrollEl(v) { docScrollEl = v; },
+    get draftKey() { return draftKey; },
+    get draftKeyOf() { return draftKeyOf; },
+    get editable() { return editable; },
+    get encInfo() { return encInfo; }, set encInfo(v) { encInfo = v; },
+    get grabScroll() { return grabScroll; },
+    get isMd() { return isMd; },
+    get justSaved() { return justSaved; }, set justSaved(v) { justSaved = v; },
+    get linksKeyOf() { return linksKeyOf; },
+    get loadCtrl() { return loadCtrl; }, set loadCtrl(v) { loadCtrl = v; },
+    get loadError() { return loadError; }, set loadError(v) { loadError = v; },
+    get loading() { return loading; }, set loading(v) { loading = v; },
+    get mdAuto() { return mdAuto; },
+    get mode() { return mode; }, set mode(v) { mode = v; },
+    get original() { return original; }, set original(v) { original = v; },
+    get pendingFs() { return pendingFs; }, set pendingFs(v) { pendingFs = v; },
+    get pendingScroll() { return pendingScroll; }, set pendingScroll(v) { pendingScroll = v; },
+    get readMap() { return readMap; },
+    get refreshFromDisk() { return refreshFromDisk; },
+    get restored() { return restored; }, set restored(v) { restored = v; },
+    get savedT() { return savedT; }, set savedT(v) { savedT = v; },
+    get setMdMode() { return setMdMode; },
+    get showToast() { return showToast; },
+    get stack() { return stack; }, set stack(v) { stack = v; },
+    get viewer() { return viewer; },
+  };
+  const expose = (o) => Object.defineProperties(P, Object.getOwnPropertyDescriptors(o));
 
   // —— 双链导航栈：栈顶=当前文档；[[链接]]/反链点击 push、返回 pop（安卓返回同步接管）——
   let stack = $state([item]);
   const cur = $derived(stack[stack.length - 1]);
   const isMd = $derived(cur.kind === 'markdown');
-  const isText = $derived(cur.kind === 'text' || isMd);
+  const isDelim = $derived(/^(csv|tsv)$/i.test(cur.ext || ''));
+  // 没扩展名 / 不认识的文件：先嗅前 4KB（sniff.v：'text' 像文本 | 'bin' 二进制 | 'forced' 用户点了「以文本方式打开」）
+  let sniff = $state(null);
+  const sniffKind = $derived(sniff?.key === draftKeyOf(cur) ? sniff.v : '');
+  const isText = $derived(cur.kind === 'text' || isMd || isDelim || sniffKind === 'text' || sniffKind === 'forced');
+  // 当前文档的读取结果：截断（只显示前 N MB）、原始编码与换行、文件字节数
+  let trunc = $state(null);        // null | { shown, total }
+  let encInfo = $state(null);      // { key, encoding, bom, eol }
+  let byteLen = $state(0);
+  const curEnc = $derived(encInfo?.key === draftKeyOf(cur) ? encInfo : null);
   // 公开分享页（/w/）是只读身份：写接口对 share 一律 401，编辑入口直接不给。
-  const editable = $derived(!IS_SHARE && !!cur.saveTarget && (cur.saveTarget.origin !== 'local' || hasLocalWrite()));
+  // 截断显示的（存回去会把文件截短）、超过服务端保存上限的、二进制硬按文本打开的不给编辑；
+  // 云端走 /api/file/save 的还得是服务端认的文本扩展名（点文件、无扩展名的它回 415，入口不给就不会存到一半才报错）
+  const editable = $derived(!IS_SHARE && !!cur.saveTarget && (cur.saveTarget.origin !== 'local' || hasLocalWrite())
+    && !trunc && !(byteLen > SAVE_MAX) && sniffKind !== 'forced' && srvSavable(cur));
+  const SRV_TEXT_EXT = new Set('txt md markdown json csv tsv log js mjs cjs ts jsx tsx css scss html htm xml svg yml yaml py rb go rs sh bat ps1 ini toml conf env sql vue c h cpp cc hpp java kt swift php lua r tex rst gitignore'.split(' '));
+  function srvSavable(c) {
+    const st = c.saveTarget;
+    if (!st || st.origin !== 'cloud' || st.nativeLocation) return true;   // 手机本地 / 电脑客户端本机写不经服务端
+    const n = String(st.rel || c.name || '').split('/').pop(), i = n.lastIndexOf('.');   // 同 path.extname：点文件没有扩展名
+    return i > 0 && SRV_TEXT_EXT.has(n.slice(i + 1).toLowerCase());
+  }
+  // 非 UTF-8 的文件不自动保存（保存要转成 UTF-8，得用户点头）：md 的停笔自动存、离开静默存都按「不可自动保存」走
+  const mdAuto = $derived(isMd && editable && isUtf8(curEnc?.encoding));
 
   // —— 未保存草稿（按文件键存内存，跨重开恢复）——
   // 值是 { text, base }：base=这份草稿基于的磁盘原文。重开时磁盘若已不是 base（期间 Claude/其他端改过），
@@ -50,8 +135,22 @@
   const draftKey = $derived(draftKeyOf(cur));
 
   let content = $state(''), original = $state('');
-  // md：'preview'(阅读) | 'live'(编辑=Live Preview) | 'source'(源码)；文本文件：'edit'(textarea)
+  // md：'preview'(阅读) | 'live'(编辑=Live Preview) | 'source'(源码)；文本文件：'view'(只读查看) | 'edit'(编辑)
   let mode = $state('preview');
+  // —— 文本文件（非 md）的查看状态 ——
+  let cv = $state(null), tv = $state(null);   // CodeView / TableView 实例
+  let wrap = $state(false);                   // 自动换行：按类别（纯文本 / 代码 / 日志 / JSON）记在本机
+  let wrapCat = '', wrapKept = null;          // wrapKept：本机记着的（或按类别默认的）那个值，用户真切换了才回写
+  let isLog = $state(false);
+  let jsonPretty = $state(null);              // { key, src, text }：压成一行的 JSON 默认格式化显示（src＝格式化的是哪份原文）
+  let jsonRaw = $state(false);                // 看原文
+  let tableRaw = $state(false);               // CSV / TSV 看原文
+  let rawBytes = null, rawFor = '';           // 读到的原始字节（手动换编码时重新解码；非响应式）
+  const ENCS = (window.__bridgeDocEnc ||= new Map());   // 文件键 → { encoding, bom, eol }：保存按原编码 / BOM 写回
+  const lang = $derived(langOf(cur.name));
+  const showTable = $derived(isDelim && !tableRaw && mode !== 'edit');
+  const jsonCan = $derived(jsonPretty?.key === draftKeyOf(cur) && jsonPretty.src === content);   // 改过 / 换过编码就作废，显示当前正文
+  const shown = $derived(mode !== 'edit' && jsonCan && !jsonRaw ? jsonPretty.text : content);
   let loading = $state(true), loadError = $state(false);
   let restored = $state(false);   // false | 'draft'（原样恢复草稿）| 'merged'（草稿与磁盘新修改已合并）
   let stale = $state(null);       // 当前文档的冲突草稿 { key, text }（横幅：恢复草稿 / 丢弃）
@@ -59,7 +158,6 @@
   // 三方合并合不上 → { key, theirs }；横幅让用户选「保留我的 / 用最新版」，期间自动保存暂停
   let conflict = $state(null);
   let justSaved = $state(false), savedT = null;   // 刚保存完：顶栏副标题短暂显示「已保存」
-  let toast = $state('');
   const dirty = $derived(content !== original);
 
   // —— 工作区协同：编辑态上抛（agent 的 workspace.view 看得到模式与未保存标记）+
@@ -76,17 +174,27 @@
   const status = $derived(
     !isText || loading ? null
       : conflict ? { kind: 'warn', text: t('与别处的修改冲突') }
-      : saving ? { kind: 'busy', text: t('正在保存…') }
+      : P.saving ? { kind: 'busy', text: t('正在保存…') }
       : dirty && editable ? { kind: 'dirty', text: t('未保存') }
       : justSaved ? { kind: 'ok', text: t('已保存') }
       : !editable ? { kind: 'ro', text: t('只读') }
       : folder ? { kind: 'path', text: folder } : null);
+  // 编码 / 换行跟在状态后面（同 VS Code 状态栏）：电脑上文本文件常显；md 绝大多数是 UTF-8，只在不是的时候才显。
+  // 触屏顶栏窄（标题 + 三个工具），只在真不是 UTF-8（GB18030 / Big5 / Shift_JIS…）时占位，BOM / CRLF 看菜单里的「编码」
+  const encText = $derived.by(() => {
+    const e = curEnc;
+    if (!isText || loading || !e) return '';
+    if (viewer.touch) return isUtf8(e.encoding) ? '' : encLabel(e.encoding, false);
+    const plain = isUtf8(e.encoding) && !e.bom;
+    if (isMd && plain) return '';
+    return encLabel(e.encoding, e.bom) + (e.eol === '\r\n' ? ' · CRLF' : '');
+  });
 
   const MD_MODES = ['preview', 'live', 'source'];
   const lastMdMode = () => (MD_MODES.includes(window.__bridgeMdMode) ? window.__bridgeMdMode : 'preview');
   function setMdMode(m) {
     if (m === mode) return;
-    if (m === 'preview' && mode !== 'preview' && dirty && isMd && editable) save(true);   // 切回阅读即落盘
+    if (m === 'preview' && mode !== 'preview' && dirty && mdAuto) P.save(true);   // 切回阅读即落盘
     grabScroll();            // 换模式不回到顶部：先记下进度，新模式渲染完按比例落回原处
     pendingScroll = true;
     mode = m;
@@ -101,6 +209,10 @@
   // 视口外的高度是估算值，纯比例会偏出几屏。停在文首时只记「顶部」，另一态也回顶（两态首屏各排各的）。
   let docScrollEl = $state(null);
   let anchor = null, pendingScroll = false;
+  // 从附件层返回（previewPop 后本组件按原条目重建）：按离开时记下的锚点落回原处
+  const RESUME = (window.__pvDocResume ||= new Map());
+  // svelte-ignore state_referenced_locally
+  { const r = RESUME.get(item?.key); if (r) { RESUME.delete(item.key); anchor = r; pendingScroll = true; } }
   const anchorDy = (h) => Math.min(120, Math.round((h || 0) * 0.2));
   const nlz = (s) => s.replace(/\r\n?/g, '\n');   // CM 文档的换行一律是 \n：两边偏移都按归一后的文本算
 
@@ -108,14 +220,14 @@
   let srcMemo = null;
   function readMap() {
     const page = docScrollEl?.firstElementChild;
-    if (!mdEl || !page || !note) return null;
+    if (!P.mdEl || !page || !P.note) return null;
     const text = nlz(content);
     if (srcMemo?.text !== text) {
-      const footnotes = scanFootnotes(note.body);
-      const base = text.length - nlz(note.body).length;
-      srcMemo = { text, base, blocks: srcBlocks(splitTopBlocks(note.body), base, (s) => lexObsBlocks(s, { footnotes })) };
+      const footnotes = scanFootnotes(P.note.body);
+      const base = text.length - nlz(P.note.body).length;
+      srcMemo = { text, base, blocks: srcBlocks(P.splitTopBlocks(P.note.body), base, (s) => lexObsBlocks(s, { footnotes })) };
     }
-    return readMapper({ root: mdEl, page, blocks: srcMemo.blocks, base: srcMemo.base, total: text.length, text });
+    return readMapper({ root: P.mdEl, page, blocks: srcMemo.blocks, base: srcMemo.base, total: text.length, text });
   }
 
   // anchor：{ top:true } 或 { pos, off, snip?, sdy? }——pos 是锚线上（或锚线下方 off 像素处、空隙吸附时）的源码位置；
@@ -125,14 +237,14 @@
   let anchorFor = null;
   function grabScroll() {
     if (anchor && anchorFor?.text === content) {
-      const sc = mode !== 'preview' ? editor?.view?.scrollDOM : docScrollEl;
+      const sc = mode !== 'preview' ? P.editor?.view?.scrollDOM : docScrollEl;
       const settled = mode !== 'preview' ? sc?.__mdeSettled : anchorFor.readSt;
       if (sc && settled != null && Math.abs(sc.scrollTop - settled) <= 2) return;
     }
     anchorFor = null;
     if (mode !== 'preview') {
-      const sc = editor?.view?.scrollDOM;
-      if (sc) anchor = sc.scrollTop <= 1 ? { top: true } : editor.topPos(anchorDy(sc.clientHeight), true);
+      const sc = P.editor?.view?.scrollDOM;
+      if (sc) anchor = sc.scrollTop <= 1 ? { top: true } : P.editor.topPos(anchorDy(sc.clientHeight), true);
       return;
     }
     const sc = docScrollEl, m = sc && readMap();
@@ -147,8 +259,8 @@
     if (!a) return;
     const af = (anchorFor = { text: content, readSt: null });
     if (mode !== 'preview') {
-      if (a.top) editor?.scrollToPos?.(0);
-      else editor?.scrollToPos?.(a.pos, anchorDy(editor.view.scrollDOM.clientHeight) + (a.off || 0), a.snip ? { snip: a.snip, sdy: a.sdy } : null);
+      if (a.top) P.editor?.scrollToPos?.(0);
+      else P.editor?.scrollToPos?.(a.pos, anchorDy(P.editor.view.scrollDOM.clientHeight) + (a.off || 0), a.snip ? { snip: a.snip, sdy: a.sdy } : null);
       return;
     }
     // 阅读态高度还会因图片解码变，补两拍；用户一动手立刻收手，不跟人抢滚动
@@ -173,58 +285,126 @@
   }
   $effect(() => {
     const el = docScrollEl;
-    mdBlocks;                                   // 阅读态 DOM 渲染完再落位
-    if (mdRendering) return;                    // 分块途中块还没长全，等全量出齐再插值
+    P.mdBlocks;                                   // 阅读态 DOM 渲染完再落位
+    if (P.mdRendering) return;                    // 分块途中块还没长全，等全量出齐再插值
     if (mode !== 'preview' || !el) return;
-    if (untrack(() => takeJumpHead())) return;  // 双链 [[笔记#标题]] 跳过来：定位到标题，这次不按进度落位
+    if (untrack(() => P.takeJumpHead())) return;  // 双链 [[笔记#标题]] 跳过来：定位到标题，这次不按进度落位
     if (!pendingScroll) return;
     pendingScroll = false;
     applyScroll();
   });
 
-  let toastT = null;
-  function showToast(m) { toast = m; clearTimeout(toastT); toastT = setTimeout(() => (toast = ''), 1800); }
+  // 提示统一走外框的 toast 出口（文档皮肤胶囊、底栏上沿往上 12px）
+  function showToast(m) { viewer.toast(m, { ms: 1800 }); }
 
   let seq = 0;   // 竞态闸：快速连点双链时只认最后一次加载
   let loadCtrl = null;   // 在途加载的中止柄：换文档/卸载时掐掉，不陪葬
   async function load() {
     const my = ++seq, c = cur, dk = draftKeyOf(c);
     loading = true; loadError = false; restored = false; stale = null; conflict = null;
-    mode = c.kind === 'markdown' ? (MD_MODES.includes(c.startMode) ? c.startMode : lastMdMode()) : 'edit';
-    loadLinks(c);
-    if (!(c.kind === 'text' || c.kind === 'markdown')) { loading = false; return; }
+    trunc = null; jsonRaw = false; tableRaw = false; rawBytes = null; rawFor = '';
+    mode = c.kind === 'markdown' ? (MD_MODES.includes(c.startMode) ? c.startMode : lastMdMode()) : 'view';
+    P.loadLinks(c);
+    const forced = sniff?.key === dk && (sniff.v === 'text' || sniff.v === 'forced');
+    const textish = c.kind === 'text' || c.kind === 'markdown' || /^(csv|tsv)$/i.test(c.ext || '') || forced;
+    // 不认识的文件（无扩展名、未知扩展名）：嗅前 4KB，像文本就按文本开，否则「无法预览」+ 以文本方式打开
+    const probe = !textish && c.kind === 'other' && !!c.url && iconKindOf(c.name) === 'file';
+    if (!textish && !probe) { loading = false; return; }
+    // 首包 12s 超时——切后台回来的半开 socket 会让 fetch 永挂（转圈永远转的元凶，
+    // 同聊天流 07-30 看门狗的病根）；头到了正文另给 120s 兜底，超时/断网走「重试」错误态（见 readCapped）
+    loadCtrl?.abort();
+    const ctrl = (loadCtrl = new AbortController());
     try {
-      let text;
+      if (probe) {
+        const head = await readCapped(c.url, { cap: 4096, size: c.size, signal: ctrl.signal });
+        if (my !== seq) return;
+        const v = looksText(head.bytes) ? 'text' : 'bin';
+        sniff = { key: dk, v };
+        if (v === 'bin') { loading = false; return; }
+      }
+      const cap = capFor(viewer.touch);
+      let text = null, det = { encoding: 'utf-8', bom: false }, bytes = null, total = Number.isFinite(c.size) ? c.size : null, truncated = false;
       if (c.text != null) {                                     // 本地：调用方已读
         text = c.text;
         // 栈里的 text 是压栈那一刻读的：跳走期间存过就旧了（返回再拿它当原文，下次自动保存会把刚存的盖回去）。能现读就现读
         if (c.saveTarget?.origin === 'local') { const fresh = localReadText(c.saveTarget.rel); if (fresh || !text) text = fresh; }
-      } else {
+        // 本地读接口按 UTF-8 解：解出替换符（GBK 老文件）且有字节地址可取 → 改按字节读、识别编码
+        if (text && text.includes('\uFFFD') && c.url) text = null;
+        else {
+          text = text || '';
+          if (text.charCodeAt(0) === 0xfeff) { text = text.slice(1); det = { encoding: 'utf-8', bom: true }; }
+          if (text.length > cap) { text = text.slice(0, cap); truncated = true; }
+        }
+      }
+      if (text == null) {
         // 这篇还有写请求在途（跳走马上回来 / 关掉马上重开）：先等它落盘再读，否则读到写入之前的旧文（最多等 8s）
         const q = SAVEQ.get(dk);
         if (q) await Promise.race([q, new Promise((r) => setTimeout(r, 8000))]);
         if (my !== seq) return;
-        // 首包 12s 超时——切后台回来的半开 socket 会让 fetch 永挂（转圈永远转的元凶，
-        // 同聊天流 07-30 看门狗的病根）；头到了正文另给 120s 兜底，超时/断网走「重试」错误态。
-        loadCtrl?.abort();
-        const ctrl = (loadCtrl = new AbortController());
-        let timer = setTimeout(() => ctrl.abort(), 12000);
-        try {
-          // no-store：/api/file 回的是 Cache-Control: max-age=30，而保存走另一个 URL（POST /api/file/save）不会让它失效——
-          // 30s 内跳回/重开会读到浏览器缓存里的旧稿，接着一编辑，自动保存就把刚存好的内容盖回去（验收 e2e-1）
-          const r = await fetch(c.url, { cache: 'no-store', credentials: 'same-origin', signal: ctrl.signal });
-          if (!r.ok) throw new Error('HTTP ' + r.status);
-          clearTimeout(timer);
-          timer = setTimeout(() => ctrl.abort(), 120000);
-          text = await r.text();
-        } finally { clearTimeout(timer); }
+        // 按字节读、带上限：超过上限只取前 cap（流式读够就掐断，几十 MB 的日志不整个拉进内存）
+        const r = await readCapped(c.url, { cap, size: c.size, signal: ctrl.signal });
+        if (my !== seq) return;
+        bytes = r.bytes; total = r.total; truncated = r.truncated;
+        det = detectEncoding(bytes);
+        text = decodeBytes(bytes, det.encoding, { partial: truncated });
       }
       if (my !== seq) return;
+      rawBytes = bytes; rawFor = dk;
+      const e = { key: dk, encoding: det.encoding, bom: det.bom, eol: eolOf(text) };
+      ENCS.set(dk, { encoding: e.encoding, bom: e.bom, eol: e.eol });
+      encInfo = e;
+      byteLen = total ?? bytes?.length ?? text.length;
+      trunc = truncated ? { shown: bytes?.length ?? cap, total } : null;
+      if (c.kind !== 'markdown') prepText(c, dk, text, truncated);
       original = text;
-      linkSigs.set(linksKeyOf(c), linkSigOf(text));   // 这次拉的出链索引对应的就是这份磁盘原文
-      content = restoreDraft(c, dk, text);
+      P.linkSigs.set(linksKeyOf(c), P.linkSigOf(text));   // 这次拉的出链索引对应的就是这份磁盘原文
+      content = truncated ? text : restoreDraft(c, dk, text);   // 截断的只读：不恢复草稿（草稿是整篇的，拿它盖会出事）
       loading = false;
     } catch { if (my === seq) { loadError = true; loading = false; } }
+  }
+  // 文本文件的查看偏好：日志识别、换行按类别取本机记忆（纯文本默认换行，代码 / 日志 / JSON 默认不换）、
+  // 压成一行的 JSON 后台格式化（失败 = 带注释 / 截断的，按原文显示）
+  function prepText(c, dk, text, truncated) {
+    const lg = langOf(c.name);
+    isLog = !lg && !/^(csv|tsv)$/i.test(c.ext || '') && looksLikeLog(text, c.name);
+    wrapCat = isLog ? 'log' : lg === 'json' ? 'json' : lg ? 'code' : 'text';
+    let w = null;
+    try { w = localStorage.getItem('pv.wrap.' + wrapCat); } catch {}
+    wrap = wrapKept = w == null ? wrapCat === 'text' : w === '1';
+    if (jsonPretty?.key !== dk) jsonPretty = null;
+    if (lg === 'json' && !truncated && looksMinified(text)) {
+      const sig = loadCtrl?.signal;
+      formatJsonAsync(text, { signal: sig }).then((s) => {
+        if (s && s !== text && draftKeyOf(cur) === dk && !sig?.aborted) jsonPretty = { key: dk, src: text, text: s };
+      }).catch(() => {});
+    }
+  }
+  // 只在用户切过之后回写（打开时读出来的 / 默认值不落盘：没动过就别替用户记一个默认）
+  $effect(() => { const w = wrap; if (wrapCat && w !== wrapKept) { wrapKept = w; try { localStorage.setItem('pv.wrap.' + wrapCat, w ? '1' : '0'); } catch {} } });
+
+  // 「以文本方式打开」：二进制 / 不认识的类型硬按文本解（只读）
+  function forceText() { sniff = { key: draftKeyOf(cur), v: 'forced' }; load(); }
+
+  // 手动换编码重新解码（VS Code「通过编码重新打开」）：有没存的修改先不让换（换了就丢）
+  async function reopenAs(encName) {
+    if (dirty) { showToast(t('有未保存的修改，先保存再换编码')); return; }
+    const c = cur, dk = draftKeyOf(c);
+    let bytes = rawFor === dk ? rawBytes : null;
+    if (!bytes) {
+      if (!c.url) return;
+      try { bytes = (await readCapped(c.url, { cap: capFor(viewer.touch), size: c.size })).bytes; }
+      catch { showToast(t('读取失败')); return; }
+      if (draftKeyOf(cur) !== dk || dirty) return;
+      rawBytes = bytes; rawFor = dk;
+    }
+    const text = decodeBytes(bytes, encName, { partial: !!trunc });
+    const det = detectEncoding(bytes.subarray(0, 4));
+    const e = { key: dk, encoding: encName, bom: det.bom && det.encoding === encName, eol: eolOf(text) };
+    ENCS.set(dk, { encoding: e.encoding, bom: e.bom, eol: e.eol });
+    encInfo = e;
+    original = text;
+    applyText(text, true);
+    if (c.kind !== 'markdown') prepText(c, dk, text, !!trunc);
   }
   // 挂载/换文档（含双链跳转）即加载。只跟 cur：load → loadLinks 同步读了 links、拉回来又写它，
   // 不隔开的话云端 md 第一次打开会被出链索引的回包再触发一整遍加载（正文重拉、阅读/编辑态被复位）
@@ -259,7 +439,7 @@
     const s = stale;
     if (!s || draftKeyOf(cur) !== s.key) return;
     STALE.delete(s.key); stale = null;
-    if (editor) editor.setDoc(s.text);
+    if (P.editor) P.editor.setDoc(s.text);
     else content = s.text;
     if (isMd && mode === 'preview') setMdMode('live');
     restored = 'draft';
@@ -280,13 +460,12 @@
   let fsT = null, pendingFs = false;
   async function refreshFromDisk() {
     const my = ++seq, c = cur, key = draftKeyOf(c);
-    if (c.text != null || !c.url) return;   // 本地 SAF 文件不是 agent 改的对象
+    if (c.text != null || !c.url || trunc) return;   // 本地 SAF 文件不是 agent 改的对象；截断显示的大文件不跟（每次事件重拉几 MB）
     try {
-      const r = await fetch(c.url, { cache: 'no-store', credentials: 'same-origin' });
-      if (!r.ok) return;
-      const text = await r.text();
+      const text = await P.readDisk(c);
+      if (text == null) return;
       if (my !== seq || loading) return;
-      if (saving) { pendingFs = true; return; }
+      if (P.saving) { pendingFs = true; return; }
       if (conflict?.key === key) { if (text !== conflict.theirs) conflict = { key, theirs: text }; return; }
       if (text === original) return;
       const base = original, mine = content;
@@ -294,22 +473,22 @@
         if (isMd && mode === 'preview') { grabScroll(); pendingScroll = true; }
         original = text;
         applyText(text, true);
-        syncLinks(c, text);
+        P.syncLinks(c, text);
         showToast(t('已同步 Claude 的修改'));
         return;
       }
       const m = merge3(base, mine, text);
-      if (m == null) { conflict = { key, theirs: text }; clearTimeout(saveT); return; }
+      if (m == null) { conflict = { key, theirs: text }; clearTimeout(P.saveT); return; }
       original = text;
       applyText(m);
       showToast(t('已合并别处对这篇的修改'));
-      resave(true);
+      P.resave(true);
     } catch { /* 跟盘失败无害，下次事件再试 */ }
   }
   // 换正文：编辑器在就走最小差异事务（光标随改动映射、Ctrl+Z 可撤销，content 由 onChange 回写）；
   // raw=true 时再把 content 设成磁盘原样（CRLF 文件：编辑器里是 LF，不设的话会被当成改动、白写一遍）
   function applyText(x, raw = false) {
-    if (editor && edFor === draftKey) editor.applyText(x);
+    if (P.editor && P.edFor === draftKey) P.editor.applyText(x);
     else content = x;
     if (raw) content = x;
   }
@@ -325,836 +504,100 @@
     return () => clearTimeout(fsT);
   });
 
-  // —— 保存：以发出那一刻的快照为准（验收 e2e-4 / e2e-3）——
-  // 写请求在途时用户还会打字、跳去别的笔记、甚至关掉查看器：await 之后不再读 cur/draftKey/dirty 这些
-  // 派生量（那时它们可能已指向另一篇，组件也可能已卸载），只认发出时拍下的那篇、那份文本——
-  // 只把真正写出去的那份记为已保存；草稿只在恰好等于那份时才删。同一篇同时只发一个请求：
-  // 在途期间又要存的记一笔，回来后按那时的最新内容补发；已经跳走/关掉的，拿草稿（每次改动都记）补发。
-  // 写入按篇串行（SAVEQ），旧稿不会后到盖新稿。
-  let saveT = null, saveFails = 0, alive = true;
-  const inflight = new Map();          // 本实例在途的写：文件键 → { again }
-  let saveTick = $state(0);            // inflight 变了 → saving 重算
-  const saving = $derived((saveTick, inflight.has(draftKey)));
-  const topItem = () => stack[stack.length - 1];   // 当前文档（直接读状态，卸载后读也不触发派生量告警）
+  expose(createDocSave(P));
 
-  // 写前校验：base=这次保存基于的那份磁盘原文。磁盘已经不是它（别处改过）→ 抛 conflict（带磁盘现状），
-  // 由 saveDoc 走三方合并，不覆盖。云端交给服务端比指纹（409）；电脑客户端本地文件壳没有读接口，
-  // 拿加载时那个地址现读一次；手机本地 SAF 现读比对（后两者读写之间有极小窗口，够用）
-  function conflictErr(current) { const e = new Error('conflict'); e.conflict = true; e.current = current; return e; }
-  async function writeDoc(c, text, base) {
-    const st = c.saveTarget, guard = typeof base === 'string';
-    if (st.origin === 'cloud' && st.nativeLocation) {
-      if (guard && c.url) {
-        let cur = null;
-        try { const r = await fetch(c.url, { cache: 'no-store', credentials: 'same-origin' }); if (r.ok) cur = await r.text(); } catch {}
-        if (cur != null && cur !== base) throw conflictErr(cur);
-      }
-      return nativeWorkspaceWriteText(st.rel, text, st.nativeLocation);
-    }
-    if (st.origin === 'cloud') {
-      try { return await api.saveFileGuarded(st.rel, text, st.ws, guard ? textHash(base) : undefined); }
-      catch (e) { if (e?.status === 409 && typeof e.body?.current === 'string') throw conflictErr(e.body.current); throw e; }
-    }
-    if (guard) { const cur = localReadText(st.rel); if (cur && cur !== base) throw conflictErr(cur); }
-    const r = localWrite(st.rel, text);
-    if (!r || r.error) throw new Error(r && r.error || t('写入失败'));
+  // —— 文本文件（非 md）：查看 ⇄ 编辑。默认只读查看（CodeView），编辑入口在顶栏工具与 ⋮ 菜单 ——
+  const textDoc = $derived(isText && !isMd && !loading && !loadError);
+  function setTextMode(m) {
+    if (m === mode || isMd) return;
+    if (m === 'edit' && !editable) return;
+    cv?.flush();
+    mode = m;
   }
-  function queueWrite(key, c, text, base) {
-    const p = (SAVEQ.get(key) || Promise.resolve()).then(() => writeDoc(c, text, base));
-    const tail = p.then(() => {}, () => {});
-    SAVEQ.set(key, tail);
-    tail.then(() => { if (SAVEQ.get(key) === tail) SAVEQ.delete(key); });
-    return p;
-  }
-
-  function save(quiet = false) {
-    if (!editable || content === original || conflict) return;
-    return saveDoc(topItem(), content, quiet, original);
-  }
-  // base：这次写入基于的磁盘原文（当前文档=original；补存草稿=草稿记的 base）
-  async function saveDoc(c, text, quiet, base) {
-    const key = draftKeyOf(c);
-    const f = inflight.get(key);
-    if (f) { f.again = true; return; }
-    inflight.set(key, { again: false }); saveTick++;
-    let ok = false, clash = null;
-    try {
-      await queueWrite(key, c, text, base);
-      ok = true;
-      const d = DRAFTS.get(key);
-      if (d?.text === text) DRAFTS.delete(key);
-      else if (d) DRAFTS.set(key, { text: d.text, base: text });   // 在途期间又改了：草稿留着兜底，它现在基于刚写下的这份
-      if (draftKeyOf(topItem()) === key) {
-        original = text; restored = false; saveFails = 0;
-        justSaved = true; clearTimeout(savedT); savedT = setTimeout(() => (justSaved = false), 2200);
-      }
-      if (alive) syncLinks(c, text);   // 出链集合变了才重算索引（见 syncLinks）
-      if (!quiet && alive) showToast(t('已保存'));
-    } catch (e) {
-      if (e?.conflict) clash = e.current;
-      else {
-        if (draftKeyOf(topItem()) === key) saveFails++;
-        if (alive) showToast(t('保存失败：{reason}', { reason: tr(e?.body?.error || e?.message || '') }));
-      }
-    } finally {
-      const again = inflight.get(key)?.again;
-      inflight.delete(key); saveTick++;
-      const isCur = alive && draftKeyOf(topItem()) === key;
-      if (clash != null) onConflict(c, key, text, base, clash);
-      else if (isCur) resave(again);
-      else if (ok) {
-        // 已跳去别的笔记 / 查看器已关：这篇离开时的最新内容在草稿里，比刚写的新就接着补存
-        const d = DRAFTS.get(key);
-        if (d && d.text !== text) saveDoc(c, d.text, true, d.base);
-      }
-      if (pendingFs && isCur) { pendingFs = false; refreshFromDisk(); }
-    }
-  }
-  // 保存时发现磁盘已被别处改过：三方合并「基准 → 我这次要写的」「基准 → 磁盘现状」。
-  //   · 合得上：磁盘现状成为新原文，正文并入对方的修改（写请求在途期间又打的字也一并保留），接着照常保存；
-  //   · 合不上：当前文档停掉自动保存、出冲突横幅；已跳走/已关的那篇把草稿留着原基准，下次打开时
-  //     restoreDraft 会发现磁盘≠基准，再合并一次或进冲突区——两种情况都不覆盖别处的修改。
-  function onConflict(c, key, text, base, theirs) {
-    const m = typeof base === 'string' ? merge3(base, text, theirs) : null;
-    if (!(alive && draftKeyOf(topItem()) === key)) {
-      if (m != null) { DRAFTS.set(key, { text: m, base: theirs }); saveDoc(c, m, true, theirs); }
-      else DRAFTS.set(key, { text, base });
-      return;
-    }
-    if (m != null) {
-      const next = content === text ? m : merge3(text, content, m);
-      if (next != null) {
-        original = theirs;
-        applyText(next);
-        showToast(t('已合并别处对这篇的修改'));
-        resave(true);
-        return;
-      }
-    }
-    conflict = { key, theirs };
-    clearTimeout(saveT);
-  }
-  // 冲突横幅：保留我的 = 以磁盘现状为基准写下编辑器里的版本（用户明确选择覆盖别处这次修改）；
-  // 用最新版 = 正文换成磁盘版本（编辑器里是一个事务，想要回自己的字可以撤销）
-  function keepMine() {
-    const cf = conflict;
-    if (!cf || cf.key !== draftKeyOf(cur)) return;
-    conflict = null;
-    saveDoc(topItem(), content, false, cf.theirs);
-  }
-  function takeTheirs() {
-    const cf = conflict;
-    if (!cf || cf.key !== draftKeyOf(cur)) return;
-    conflict = null;
-    original = cf.theirs;
-    applyText(cf.theirs, true);
-    DRAFTS.delete(cf.key);
-  }
-  // 写完之后当前文档仍有没存的：失败按 3s 重试（限 3 次，草稿始终兜底）；在途期间有人要过保存就立刻补发；
-  // md 编辑态照常 1.2s 自动保存（文本文件仍是手动保存，不替它自动存）
-  function resave(again) {
-    if (content === original || !editable || conflict) return;
-    clearTimeout(saveT);
-    if (saveFails > 0) { if (saveFails < 3) saveT = setTimeout(() => save(true), 3000); return; }
-    if (again || (isMd && mode !== 'preview')) saveT = setTimeout(() => save(true), again ? 0 : 1200);
-  }
-
-  // md 编辑态：停笔 1.2s 自动落盘（Obsidian 无保存键心智）；文本文件仍手动保存
-  $effect(() => {
-    content;
-    if (loading || !isMd || !editable || mode === 'preview' || !dirty || conflict) return;
-    clearTimeout(saveT);
-    saveT = setTimeout(() => save(true), 1200);
-    return () => clearTimeout(saveT);
-  });
-
-  // md 可保存 → 离开时静默落盘（失败有草稿兜底）；只有不可自动保存时才弹确认
-  function guardDirty() {
-    if (!dirty) return true;
-    if (isMd && editable) { save(true); return true; }
-    return confirm(t('有未保存的修改，确定离开？（草稿会临时保留）'));
-  }
-  function back() {
-    if (!guardDirty()) return;
-    if (stack.length > 1) stack = stack.slice(0, -1);
-    else onClose?.();
-  }
-  function popNote() { if (stack.length > 1 && guardDirty()) stack = stack.slice(0, -1); }
-  $effect(() => { if (stack.length > 1) return pushBackLayer(popNote); });   // 系统返回：先弹笔记栈，再轮到关查看器
-
-  // —— md 双链数据（/api/file/mdlinks；按 rel 缓存，返回导航秒出，后台刷新）——
-  const LINKS_CACHE = (window.__bridgeMdLinks ||= new Map());
-  let links = $state(null);
-  // 当前文档的出链索引在路上、手上又没有缓存可先用：![[图]] 先占位（embedUrl 给 ''），不按「笔记同目录/名字」
-  // 猜一个地址发请求——猜错就是每张图一次 404 加一闪裂图，索引到了再换真地址
-  let linksPending = $state(false);
-  let linksFor = '';   // links 属于哪篇（linksKeyOf）：同一篇刷新时旧索引留到新的到货，换篇才清空（不然阅读态整篇重渲两次、图先掉回兜底地址再换回）
-  async function loadLinks(c) {
-    const cacheKey = linksKeyOf(c);
-    if (linksFor !== cacheKey) { links = null; linksFor = cacheKey; }
-    linksPending = false;
-    // primary 的双链/反链仍由服务端算（它就在 vault 根上）；服务端不认识的位置（额外位置 / 连远端时这台电脑的文件）才跳过。
-    if (c.kind !== 'markdown' || c.saveTarget?.origin !== 'cloud' || nativeLocLocalOnly(c.saveTarget?.nativeLocation)) return;
-    const rel = c.saveTarget.rel;
-    if (LINKS_CACHE.has(cacheKey)) links = LINKS_CACHE.get(cacheKey);
-    else if (!links) linksPending = true;
-    try {
-      const r = await api.mdLinks(rel, c.saveTarget.ws);
-      LINKS_CACHE.set(cacheKey, r);
-      if (linksKeyOf(cur) === cacheKey) links = r;
-    } catch {}
-    finally { if (linksKeyOf(cur) === cacheKey) linksPending = false; }   // 失败也收：退回按名单/同目录解析
-  }
-  // 保存/跟盘后要不要重算出链：只看正文里的出链集合（[[ ]] / ![[ ]] / 相对 md 链接）变没变——反链是别的
-  // 笔记链过来的，跟这篇怎么改无关。以前每次自动保存（≥10s 一次）都整篇重算，服务端每次读整棵树的 md。
-  // 变了也按 10s 限频合并（连着改几个链接只算最后一次）
-  const linkSigs = new Map();   // linksKeyOf → 上次拉索引时的出链集合
-  let linksT = null, lastLinksAt = 0;
-  const linkSigOf = (text) => [...new Set(Array.from(String(text).matchAll(/(!?)\[\[([^[\]\n]+?)\]\]|\]\(([^()\s]+?\.md)\)/gi),
-    (m) => (m[2] != null ? m[1] + m[2].split(/[|#]/)[0].trim().toLowerCase() : 'md:' + m[3].toLowerCase())))].sort().join('\n');
-  function syncLinks(c, text) {
-    const key = linksKeyOf(c), sig = linkSigOf(text);
-    if (linkSigs.get(key) === sig) return;
-    linkSigs.set(key, sig);
-    clearTimeout(linksT);
-    linksT = setTimeout(() => {
-      lastLinksAt = Date.now();
-      LINKS_CACHE.delete(key);
-      if (alive && linksKeyOf(topItem()) === key) loadLinks(topItem());
-    }, Math.max(0, lastLinksAt + 10_000 - Date.now()));
-  }
-  const outLinks = $derived(links?.outgoing?.filter((o) => !o.embed) || []);
-  const blCount = $derived(links?.backlinks?.reduce((n, b) => n + b.count, 0) || 0);
-
-  // —— 笔记结构：frontmatter 属性 + 正文渲染 + 统计 ——
-  const note = $derived(isMd ? parseNote(content) : null);
-  // 词数/字符数只在尾栏显示，不必逐键重算（长文档每键整篇扫一遍）：打开/换篇/存盘后当场算，编辑中停笔 400ms 再算
-  let stats = $state(null), statsT = null, statsFor = '';
-  $effect(() => {
-    const body = note?.body, key = draftKey;
-    clearTimeout(statsT);
-    if (body == null) { stats = null; return; }
-    if (statsFor !== key || loading || !dirty) { statsFor = key; stats = noteStats(body); return; }
-    statsT = setTimeout(() => { stats = noteStats(body); }, 400);
-    return () => clearTimeout(statsT);
-  });
-  let propsOpen = $state(true);
-
-  const dirOf = (rel) => String(rel || '').split('/').slice(0, -1).join('/');
-  function joinRel(dir, p) {
-    const segs = (dir ? dir.split('/') : []).concat(String(p).split('/'));
-    const out = [];
-    for (const s of segs) { if (!s || s === '.') continue; s === '..' ? out.pop() : out.push(s); }
-    return out.join('/');
-  }
-
-  // —— [[ 补全名单（/api/file/mdnames，与 mdlinks 同一棵目录树）——
-  // 编辑器补全用；resolveWiki / embedUrl 也拿它兜底：出链只在保存后重算，编辑时新写的 [[X]]
-  // 在那之前点开会报「未找到笔记」。按「位置 + 目录」缓存 30s，过期先给旧名单、后台换新。
-  // 本地（手机 SAF）没有服务端遍历，退化成同目录；分享只读页/接口不可用时给空表（补全不弹）。
-  const NAMES_CACHE = (window.__bridgeMdNames ||= new Map());
-  const ATTACH_RE = /\.(png|jpe?g|gif|webp|svg|bmp|avif|heic|ico|pdf|mp3|wav|m4a|ogg|flac|aac|opus|mp4|webm|mov|mkv|ogv|m4v|canvas|base)$/i;
-  const namesKeyOf = (c) => (c.saveTarget?.origin || '') + ':' + (c.saveTarget?.ws || c.saveTarget?.nativeLocation || '') + ':' + dirOf(c.saveTarget?.rel || '');
-  let namesNow = null;   // 当前笔记最近拿到的名单（embedUrl 同步查；换文档即清）
-  $effect(() => { cur; namesNow = null; });
-  async function fetchNames(c) {
-    const st = c.saveTarget;
-    if (c.kind !== 'markdown' || !st) return [];
-    const dir = dirOf(st.rel);
-    if (st.origin === 'local') {
-      let l; try { l = localList(dir); } catch {}
-      const arr = Array.isArray(l?.items) ? l.items : Array.isArray(l) ? l : [];
-      return arr.filter((f) => f && !f.isDir && f.name && (MD_EXT_RE.test(f.name) || ATTACH_RE.test(f.name))).map((f) => {
-        const md = MD_EXT_RE.test(f.name);
-        return { name: md ? f.name.replace(/\.[^.]+$/, '') : f.name, md, path: joinRel(dir, f.name), rel: f.name };
-      });
-    }
-    if (nativeLocLocalOnly(st.nativeLocation)) return [];   // 服务端不认识的位置（同 loadLinks）
-    try {
-      const r = await api.mdNames(st.rel, st.ws);
-      const base = dir ? dir + '/' : '';
-      const names = (r?.names || []).map((n) => ({ ...n, rel: base && n.path.startsWith(base) ? n.path.slice(base.length) : n.path }));
-      names.truncated = !!r?.truncated;
-      return names;
-    } catch { return []; }
-  }
-  function linkNames(c = cur) {
-    const key = namesKeyOf(c), hit = NAMES_CACHE.get(key);
-    let p = hit?.p;
-    if (!hit || Date.now() - hit.at >= 30_000) {
-      const fresh = fetchNames(c).then((names) => (names.length || !hit ? names : hit.p));   // 刷新失败别拿空表盖掉旧的
-      NAMES_CACHE.set(key, { at: Date.now(), p: fresh });
-      p = hit ? hit.p : fresh;
-    }
-    return p.then((names) => {
-      if (namesKeyOf(cur) === key && namesNow !== names) { namesNow = names; refreshEmbeds(); }   // 名单到货：编辑态的嵌入可能解析得出了
-      return names;
-    });
-  }
-  // 在名单里认一个 [[名字]]：带路径的按相对路径后缀认（同服务端 mdlinks），裸名先笔记后附件；
-  // 名单已按离当前笔记的远近排好，取第一个就是最浅的那个（与 mdlinks「同名取最浅」一致）
-  function findInNames(names, target) {
-    const k = String(target || '').trim().replace(/\\/g, '/').toLowerCase();
-    if (!k || !names?.length) return null;
-    const noExt = k.replace(/\.(md|markdown|mdown|mkd)$/, '');
-    if (k.includes('/')) {
-      return names.find((n) => {
-        const s = (n.md ? n.path.replace(/\.[^./]+$/, '') : n.path).toLowerCase();
-        const want = n.md ? noExt : k;
-        return s === want || s.endsWith('/' + want);
-      }) || null;
-    }
-    return names.find((n) => n.md && n.name.toLowerCase() === noExt) || names.find((n) => !n.md && n.name.toLowerCase() === k) || null;
-  }
-  // [[笔记#标题 补全：认出那篇笔记、取原文（标题由补全侧抽取并缓存）
-  async function readNote(name) {
-    const c = cur, st = c.saveTarget;
-    if (!st) return null;
-    const k = String(name).toLowerCase();
-    const o = links?.outgoing?.find((x) => x.path && x.name.toLowerCase() === k);
-    const rel = o?.path || findInNames(await linkNames(c), name)?.path;
-    if (!rel || !MD_EXT_RE.test(rel)) return null;
-    if (rel === st.rel) return content;
-    if (st.origin === 'local') { try { return localReadText(rel); } catch { return null; } }
-    try {
-      const r = await fetch(cloudFileUrl(rel, { ws: st.ws, nativeLocation: st.nativeLocation }), { cache: 'no-store', credentials: 'same-origin' });   // 同 load()：别拿 30s 缓存里的旧标题
-      return r.ok && +(r.headers.get('content-length') || 0) < 2_000_000 ? await r.text() : null;
-    } catch { return null; }
-  }
-
-  // ![[嵌入]] / 相对资源 → 可加载 URL：mdlinks 已解析的路径优先，回落同目录拼接。
-  // wiki=true（![[名字]]，按全库名字解析）且出链索引还在路上、名单里也没有 → ''（占位，见 linksPending）
-  const fileUrlOf = (st, rel) => (st.origin === 'cloud' ? cloudFileUrl(rel, { ws: st.ws, nativeLocation: st.nativeLocation }) : localFileUrl(rel));
-  const resolvedEmbed = (name) => {
-    const k = String(name).toLowerCase();
-    return links?.outgoing?.find((o) => o.path && o.name.toLowerCase() === k)?.path
-      || findInNames(namesNow, name)?.path || null;   // 编辑时新插的 ![[附件]]：出链还没重算，先认补全名单
-  };
-  function embedUrl(name, wiki = false) {
-    const st = cur.saveTarget;
-    if (!st) return null;
-    const rel = resolvedEmbed(name);
-    if (!rel && wiki && linksPending) return '';
-    return fileUrlOf(st, rel || joinRel(dirOf(st.rel), name));
-  }
-  // 主地址只是猜的（索引和名单里都没有：额外授权位置、手机本地、索引失败）时的备选：<笔记目录>/attachments/<名字>
-  //（bridge 插图的落盘处，同 saveAttachment）。阅读态/编辑态的图加载失败时按序换上
-  function embedAlts(name) {
-    const st = cur.saveTarget;
-    if (!st || String(name).includes('/') || resolvedEmbed(name)) return [];
-    return [fileUrlOf(st, joinRel(dirOf(st.rel), ATTACH_DIR + '/' + name))];
-  }
-  // 阅读态（与编辑态 callout 卡里的 HTML）：img 带 data-alt 的，加载失败换下一个备选（error 不冒泡，挂捕获）
-  function embedFallback(e) {
-    const img = e.target;
-    if (img?.tagName !== 'IMG' || !img.dataset?.alt) return;
-    const [next, ...rest] = img.dataset.alt.split('\n');
-    if (rest.length) img.dataset.alt = rest.join('\n'); else img.removeAttribute('data-alt');
-    if (EMBED_SRC_OK.test(next)) img.src = next;
-  }
-  // —— 插图 / 附件（编辑器粘贴、拖入、「插入 ▸ 图片或附件…」→ mdeditor/attach.js 调这里）——
-  // 存放位置照 Obsidian「当前文件夹下的子文件夹」：<笔记目录>/attachments/（没有就建）。手机本地（SAF）
-  // 不能建目录：已有 attachments/ 就放进去，否则放笔记同目录。链接写法照 Obsidian「尽可能短」：名单里
-  // 这个名字只指向刚存的文件就写裸名，否则带上 attachments/ 前缀，免得认到别处的同名图。
-  const ATTACH_DIR = 'attachments';
-  async function saveAttachment(file, name) {
-    const st = cur.saveTarget;
-    if (!st || IS_SHARE) throw new Error(t('此文档不可写'));
-    const dir = dirOf(st.rel);
-    let folder, finalName;
-    if (st.origin === 'local') {
-      if (file.size > 20 * 1024 * 1024) throw new Error(t('手机本地附件不能超过 20MB'));
-      const here = localList(dir);
-      const hasSub = here.some((f) => f.isDir && f.name === ATTACH_DIR);
-      folder = hasSub ? joinRel(dir, ATTACH_DIR) : dir;
-      const taken = new Set((hasSub ? localList(folder) : here).map((f) => f.name.toLowerCase()));
-      finalName = name;
-      const dot = name.lastIndexOf('.'), base = dot > 0 ? name.slice(0, dot) : name, ext = dot > 0 ? name.slice(dot) : '';
-      for (let i = 1; taken.has(finalName.toLowerCase()); i++) finalName = `${base} (${i})${ext}`;   // SAF 同名直接覆盖，先避让
-      const b64 = await new Promise((resolve, reject) => {
-        const fr = new FileReader();
-        fr.onload = () => resolve(String(fr.result).replace(/^data:[^,]*,/, ''));
-        fr.onerror = () => reject(fr.error || new Error(t('读取文件失败')));
-        fr.readAsDataURL(file);
-      });
-      const r = localWriteB64(joinRel(folder, finalName), b64);
-      if (!r.ok) throw new Error(r.error);
-      finalName = r.name || finalName;
-    } else {
-      if (nativeLocLocalOnly(st.nativeLocation)) throw new Error(t('这个位置暂不支持插入附件'));
-      folder = joinRel(dir, ATTACH_DIR);
-      const id = 'up' + Math.random().toString(36).slice(2, 12), CHUNK = 1024 * 1024;
-      const ws = st.ws ? '&ws=' + encodeURIComponent(st.ws) : '';
-      for (let off = 0; ; off += CHUNK) {
-        const last = off + CHUNK >= file.size ? 1 : 0;
-        const r = await api.post(`/api/files/upload?path=${encodeURIComponent(folder)}&id=${id}&last=${last}&mk=1&name=${encodeURIComponent(name)}${ws}`, file.slice(off, off + CHUNK));
-        if (last) { finalName = r?.name || name; break; }
-      }
-    }
-    const rel = joinRel(folder, finalName);
-    // 补全/嵌入名单里补上新文件：embedUrl 立刻认得 ![[它]]（出链要等保存后才重算）
-    const entry = { name: finalName, md: false, path: rel, rel: rel.slice(dir ? dir.length + 1 : 0) };
-    let names = [];
-    try { names = await linkNames(); } catch {}
-    const clash = findInNames(names, finalName);
-    // 手机本地的名单只列笔记同目录，放进 attachments/ 的下次打开就认不出裸名 → 一律带前缀
-    const link = (clash && clash.path !== rel) || (st.origin === 'local' && folder !== dir) ? entry.rel : finalName;
-    for (const list of [names, namesNow]) if (list && !list.some((n) => n.path === rel)) list.push(entry);
-    return { link, rel };
-  }
-
-  // 拖进来的文件本来就在这个工作空间里（桌面端从文件面板 / 资源管理器拖）：不复制，直接写链接（Obsidian
-  // 从侧栏拖笔记/附件同款）。绝对路径→相对路径由服务端换算（壳不把位置根的绝对路径给页面）。
-  // 笔记目录子树里的写 [[ ]]（同名唯一写裸名，否则带相对笔记目录的路径；md 去扩展名、不嵌入）；
-  // 子树外的 [[ ]] 认不到（名单只扫子树），写标准相对链接 ![](../x.png) / [名](../x.md)。
-  async function linkExisting(file) {
-    const st = cur.saveTarget;
-    if (!st || st.origin !== 'cloud' || nativeLocLocalOnly(st.nativeLocation)) return null;
-    const abs = nativePathForFile(file);
-    if (!abs) return null;
-    let rel = null;
-    try { rel = (await api.post('/api/files/relpaths', { paths: [abs], ws: st.ws || '' }))?.rels?.[0] || null; } catch {}
-    if (!rel) return null;
-    const dir = dirOf(st.rel), name = rel.split('/').pop();
-    const md = MD_EXT_RE.test(name), embed = !md && ATTACH_RE.test(name) && !/\.(canvas|base)$/i.test(name);
-    if (!dir || rel.startsWith(dir + '/')) {
-      const sub = dir ? rel.slice(dir.length + 1) : rel;
-      const bare = md ? name.replace(/\.[^.]+$/, '') : name;
-      let names = [];
-      try { names = await linkNames(); } catch {}
-      const hit = findInNames(names, bare);
-      const target = hit && hit.path !== rel ? (md ? sub.replace(/\.[^.]+$/, '') : sub) : bare;
-      return { text: (embed ? '!' : '') + '[[' + target + ']]' };
-    }
-    const up = dir.split('/'), down = rel.split('/');
-    let k = 0;
-    while (k < up.length && k < down.length - 1 && up[k] === down[k]) k++;
-    const relPath = [...Array(up.length - k).fill('..'), ...down.slice(k)].join('/').replace(/ /g, '%20');
-    return { text: embed ? `![](${relPath})` : `[${md ? name.replace(/\.[^.]+$/, '') : name}](${relPath})` };
-  }
-
-  // —— 阅读态分块渐进渲染 ——
-  // 整篇同步 renderObsMarkdown 在大文档（长研报/大量公式表格）上会把主线程冻住十几秒起：
-  // 转圈是合成器线程在动、点返回却毫无反应——「卡加载还退不出去」的真相就是这一口气渲染。
-  // 复用聊天流式的 findSafeCut 顶层块切点把正文切成 ~8KB 块：首块当帧就出，其余块按
-  // 每帧 ~12ms 预算分帧追加，返回/切模式随时点随时走。块前缀字符串不变，Svelte each
-  // 直接跳过已渲染块，追加只长尾巴。
-  let mdBlocks = $state([]);        // 已出炉的 HTML 块
-  let mdRendering = $state(false);  // 队列里还有块（文末出细转圈）
-  let renderJob = 0;
-  function splitTopBlocks(text) {
-    const parts = [];
-    let rest = text;
-    for (;;) {
-      const cut = findSafeCut(rest, 8000, 400);
-      if (cut < 0) break;
-      parts.push(rest.slice(0, cut));
-      rest = rest.slice(cut);
-    }
-    if (rest) parts.push(rest);
-    return parts;
-  }
-  $effect(() => {
-    // 显式依赖：正文 + 双链索引（![[嵌入]]/相对资源 URL 靠 links 解析，索引到货要重渲染；在路上时嵌入先占位）
-    const body = isMd && mode === 'preview' && !loading && !loadError ? (note?.body ?? '') : null;
-    links; linksPending;
-    const job = ++renderJob;
-    if (body == null) { mdBlocks = []; mdRendering = false; return; }
-    const parts = splitTopBlocks(body);
-    // 脚注定义预扫全文：引用和定义常不在同一块，各块共用这一个上下文 → 编号全篇一致，
-    // 脚注区等最后一块渲完再补在文末（只出一次）
-    const footnotes = scanFootnotes(body);
-    const acc = [];
-    // 分帧调度：前台跟 rAF 走 60fps；后台页 rAF 被浏览器挂起（本项目老坑），
-    // setTimeout 兜底保证切后台也能把剩余块渲完，回前台不是半篇。
-    const schedule = () => {
-      let ran = false;
-      const run = () => { if (ran) return; ran = true; step(); };
-      requestAnimationFrame(run);
-      setTimeout(run, 250);
-    };
-    const step = () => {
-      if (job !== renderJob) return;
-      const t0 = performance.now();
-      while (acc.length < parts.length && performance.now() - t0 < 12) acc.push(renderObsMarkdown(parts[acc.length], { embedUrl, embedAlts, footnotes }));
-      if (acc.length < parts.length) { mdBlocks = [...acc]; mdRendering = true; schedule(); return; }
-      const notes = renderFootnoteSection(footnotes, { embedUrl, embedAlts });
-      mdBlocks = notes ? [...acc, notes] : [...acc];
-      mdRendering = false;
-    };
-    step();
-    return () => { renderJob++; };   // 卸载/换文档：掐断分帧链
-  });
-
-  // —— 文末尾栏：两模式共用一份 DOM，谁在前台谁收编（阅读态挂进 .doc-tailhost；
-  //    编辑态由 CM 文末块 widget 收编，见 mdeditor/tail.js）——
-  let tailEl = $state(null), tailHost = $state(null);
-  $effect(() => { if (tailHost && tailEl) { tailEl.hidden = false; tailHost.appendChild(tailEl); } });
-
-  // —— 点击接管：[[双链]] / 相对 md 链接 → 查看器内跳转；#锚 → 滚到标题 ——
-  let mdEl = $state(null);
-  // ![[图]] 备选地址的换图（embedFallback）：阅读态正文 + 编辑器容器（callout 卡里的 HTML）各挂一个捕获监听
-  $effect(() => {
-    const els = [mdEl, edEl].filter(Boolean);
-    for (const el of els) el.addEventListener('error', embedFallback, true);
-    return () => { for (const el of els) el.removeEventListener('error', embedFallback, true); };
-  });
-  // 触屏长选区护栏：拖选择柄时固定端滚出屏幕会被浏览器误命中到文首/左侧聊天（选区溢出全文），
-  // 活动端拖出正文会跨进别的面板——见 lib/touchSelection.js；拖到上下边缘自动滚动见 touchAutoScroll.js
-  let pageEl = $state(null);
-  $effect(() => {
-    if (!pageEl) return;
-    const offGuard = guardSelection(pageEl, { scroller: () => docScrollEl, allEl: () => mdEl });
-    const offScroll = edgeAutoScroll(pageEl, { scroller: () => docScrollEl });
-    return () => { offGuard(); offScroll(); };
-  });
-  // head：[[笔记#标题]] / 相对链接的 #片段——新笔记加载、渲染完后定位到该标题（验收 e2e-8）
-  function openNote(rel, head = '') {
-    if (!guardDirty()) return;
-    // name 必须取 rel 的真实文件名（带扩展名）——normalize 按 name 推 kind，
-    // 反链/出链给的是去掉 .md 的展示名，直接用会被当成未知类型走占位页。
-    const base = { rel, name: rel.split('/').pop() };
-    const it = cur.saveTarget?.origin === 'local'
-      ? normalizeItem({ origin: 'local', ...base, text: localReadText(rel) })
-      : normalizeItem({ origin: 'cloud', ...base, ws: cur.saveTarget?.ws || '', nativeLocation: cur.saveTarget?.nativeLocation || '' });
-    stack = [...stack, it];
-    jumpHead = head ? { key: draftKeyOf(it), depth: stack.length, head } : null;
-  }
-  // 跨笔记跳标题只消费一次（返回/重载这篇不再跳）；两态各自定位：阅读态滚 DOM 标题，编辑态交给 CM
-  let jumpHead = null;
-  function takeJumpHead() {
-    const j = jumpHead;
-    if (!j || loading || stack.length !== j.depth || draftKeyOf(cur) !== j.key) return false;
-    jumpHead = null;
-    pendingScroll = false;
-    if (mode === 'preview') {
-      // 等 tick：本 effect 与 {@html} 块的更新同一轮 flush、effect 先跑，这时标题还没进 DOM（同代码块头那条）
-      tick().then(() => {
-        const sc = docScrollEl;
-        if (!scrollToHeading(j.head, { instant: true }) || !sc) return;
-        const st0 = sc.scrollTop;   // 图片/公式晚到撑高了上文：过一会儿再对一次（用户已经动手就不管）
-        setTimeout(() => { if (sc.isConnected && Math.abs(sc.scrollTop - st0) <= 2) findHeadEl(j.head)?.scrollIntoView({ block: 'start' }); }, 250);
-      });
-    } else if (editor && !editor.scrollToHeading(j.head, { select: false })) showToast(t('找不到标题「{name}」', { name: j.head }));
-    return true;
-  }
-  // 标题匹配：先比原文（忽略大小写、首尾空白），再比 slug 口径（空白/下划线/连字符算同一个 -、去标点）——
-  // 相对链接的 #片段常写成 GitHub 式 slug；Obsidian 的 [[笔记#父标题#子标题]] 认最后一段
-  const headSlug = (s) => String(s).trim().toLowerCase().replace(/[\s_-]+/g, '-').replace(/[^\p{L}\p{N}-]/gu, '');
-  function findHeadEl(txt) {
-    const hs = [...(mdEl?.querySelectorAll('h1,h2,h3,h4,h5,h6') || [])];
-    const raw = String(txt).trim(), last = raw.split('#').filter((s) => s.trim()).pop()?.trim() || raw;
-    for (const w of raw === last ? [raw] : [raw, last]) {
-      const lw = w.toLowerCase(), sw = headSlug(w);
-      const h = hs.find((x) => x.textContent.trim().toLowerCase() === lw) || (sw && hs.find((x) => headSlug(x.textContent) === sw));
-      if (h) return h;
-    }
-    return null;
-  }
-  function scrollToHeading(txt, { instant = false } = {}) {
-    const h = findHeadEl(txt);
-    if (h) { h.scrollIntoView({ behavior: instant ? 'auto' : 'smooth', block: 'start' }); return true; }
-    showToast(t('找不到标题「{name}」', { name: txt }));
+  const toggleEdit = () => setTextMode(mode === 'edit' ? 'view' : 'edit');
+  expose(createDocFind(P));
+  function docKeys(e) {
+    if (loading || loadError || !isText || e.isComposing) return false;
+    if (isMd) return P.mdKeys(e);
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey && !e.shiftKey && e.code === 'KeyS') { if (editable && dirty) P.save(); return true; }
+    if (showTable ? tv?.handleKey(e) : cv?.handleKey(e)) return true;
+    if (e.key === 'Escape' && mode === 'edit') { setTextMode('view'); return true; }
     return false;
   }
-  async function resolveWiki(name, head = '') {
-    const c = cur, k = String(name).toLowerCase();
-    const hit = links?.outgoing?.find((o) => o.path && o.name.toLowerCase() === k)
-      || findInNames(await linkNames(c), name);   // 出链只在保存后重算：编辑时新写的 [[X]] 先查补全名单
-    if (c !== cur) return;                         // 等名单期间已经跳走了
-    if (hit) {
-      if (MD_EXT_RE.test(hit.path)) {
-        // [[本篇#标题]]：就地跳，不再把同一篇压一层栈重载
-        if (head && hit.path === cur.saveTarget?.rel) {
-          if (mode === 'preview') scrollToHeading(head);
-          else if (!editor?.scrollToHeading(head)) showToast(t('找不到标题「{name}」', { name: head }));
-          return;
-        }
-        return openNote(hit.path, head);
-      }
-      openAttachment(hit.path);   // 附件类：应用内统一查看器（曾经 window.open 在桌面壳会被丢去系统浏览器）
-      return;
+  function docTools() {
+    if (isMd && mode === 'preview' && !loading && !loadError && !viewer.touch) return [{ id: 'find', icon: 'search', label: t('查找'), kbd: 'Ctrl+F', active: P.fOpen, onClick: P.openMdFind }];
+    if (!textDoc) return [];
+    const edit = editable ? { id: 'edit', icon: 'edit', label: mode === 'edit' ? t('完成编辑') : t('编辑'), active: mode === 'edit', onClick: toggleEdit } : null;
+    if (showTable) {
+      return [
+        { id: 'raw', icon: 'code', label: t('查看原文'), onClick: () => (tableRaw = true) },
+        { id: 'find', icon: 'search', label: t('筛选行'), kbd: 'Ctrl+F', onClick: () => tv?.openFind() },
+        edit,
+      ].filter(Boolean);
     }
-    if (cur.saveTarget?.origin === 'local') return resolveLocalWiki(name, head);
-    showToast(links ? t('未找到笔记「{name}」', { name }) : t('链接索引加载中…'));
+    const out = [];
+    if (isDelim && mode !== 'edit') out.push({ id: 'table', icon: 'table', label: t('表格视图'), onClick: () => (tableRaw = false) });
+    else if (!viewer.touch) out.push({ id: 'wrap', icon: 'wrap', label: t('自动换行'), kbd: 'Alt+Z', active: wrap, onClick: () => (wrap = !wrap) });
+    out.push({ id: 'find', icon: 'search', label: t('查找'), kbd: 'Ctrl+F', onClick: () => cv?.openFind() });
+    if (edit) out.push(edit);
+    return out.slice(0, 3);
   }
-  function resolveLocalWiki(name, head = '') {
-    const dir = dirOf(cur.saveTarget.rel);
-    let l; try { l = localList(dir); } catch {}
-    const arr = Array.isArray(l?.items) ? l.items : Array.isArray(l) ? l : [];
-    const k = String(name).toLowerCase();
-    const hit = arr.find((f) => f && !f.isDir && MD_EXT_RE.test(f.name || '') && String(f.name).replace(/\.[^.]+$/, '').toLowerCase() === k);
-    if (hit) openNote(joinRel(dir, hit.name), head);
-    else showToast(t('未找到笔记「{name}」', { name }));
-  }
-  // 相对链接拆成 路径 + #片段（片段交给 openNote 定位标题，不再直接扔掉）
-  function splitHref(href) {
-    const s = String(href), i = s.indexOf('#');
-    let p = i < 0 ? s : s.slice(0, i), h = i < 0 ? '' : s.slice(i + 1);
-    try { p = decodeURIComponent(p); } catch {}
-    try { h = decodeURIComponent(h); } catch {}
-    return [p, h];
-  }
-  // 阅读态给代码块补围栏头（语言 + 复制）——编辑态的 fence head 有这一条，两边得长一样。
-  // 四空格缩进式代码块（pre.indented）编辑态没有围栏行、也就没有头，这里也不补。
-  // 等 tick：本 effect 和 {@html} 块的更新在同一轮 flush 里，effect 先跑——直接插会插进马上被
-  // 换掉的旧 DOM（katex 到货/正文变了、块字符串变化时整块重建，头就丢了；实测首次打开带公式的
-  // 笔记一个头都没有）。tick 之后 DOM 已是新的。
-  $effect(() => {
-    mdBlocks;
-    const el = mdEl;
-    if (!el) return;
-    tick().then(() => {
-      for (const pre of el.querySelectorAll('pre:not(.indented)')) {
-        if (pre.firstElementChild?.classList.contains('doc-fence')) continue;
-        const lang = (String(pre.querySelector('code')?.className || '').match(/language-([\w+#-]+)/) || [])[1] || '';
-        const head = document.createElement('div');
-        head.className = 'doc-fence';
-        head.innerHTML = '<span class="doc-fence-lang"></span><button type="button" class="doc-fence-copy">' + t('复制') + '</button>';
-        head.firstChild.textContent = lang;
-        pre.insertBefore(head, pre.firstChild);
+  function docMenu() {
+    const out = [];
+    if (item.origKind === 'image') out.push({ id: 'asImage', label: t('查看图片'), icon: 'image', onSelect: () => previewViewAs('image') });
+    if (!isText || loading || loadError) return out;
+    if (isMd && mode === 'preview') out.push({ id: 'find', label: t('查找…'), icon: 'search', kbd: 'Ctrl+F', onSelect: P.openMdFind });
+    if (!isMd) {
+      if (editable) out.push({ id: 'edit', label: mode === 'edit' ? t('完成编辑') : t('编辑'), icon: 'edit', onSelect: toggleEdit });
+      if (showTable) {
+        out.push({ id: 'find', label: t('筛选行…'), icon: 'search', kbd: 'Ctrl+F', onSelect: () => tv?.openFind() });
+        out.push({ id: 'goto', label: t('跳到行…'), icon: 'gotoLine', kbd: 'Ctrl+G', onSelect: () => tv?.openGoto() });
+        out.push({ id: 'raw', label: t('查看原文'), icon: 'code', onSelect: () => (tableRaw = true) });
+      } else {
+        out.push({ id: 'find', label: t('查找…'), icon: 'search', kbd: 'Ctrl+F', onSelect: () => cv?.openFind() });
+        out.push({ id: 'goto', label: t('跳到行…'), icon: 'gotoLine', kbd: 'Ctrl+G', onSelect: () => cv?.openGoto() });
+        out.push({ id: 'wrap', label: t('自动换行'), icon: 'wrap', kbd: 'Alt+Z', checked: wrap, keepOpen: true, onSelect: () => (wrap = !wrap) });
+        out.push({ id: 'fs', label: t('字号'), icon: 'textSize', submenu: { title: t('字号'), items: () => [
+          { id: 'fsUp', label: tc('字号', '放大'), icon: 'zoomIn', kbd: 'Ctrl+=', keepOpen: true, onSelect: () => cv?.zoom(1) },
+          { id: 'fsDown', label: tc('字号', '缩小'), icon: 'zoomOut', kbd: 'Ctrl+-', keepOpen: true, onSelect: () => cv?.zoom(-1) },
+          { id: 'fsReset', label: t('默认大小'), kbd: 'Ctrl+0', onSelect: () => cv?.zoomReset() },
+        ] } });
+        if (isDelim && mode !== 'edit') out.push({ id: 'table', label: t('表格视图'), icon: 'table', onSelect: () => (tableRaw = false) });
+        if (jsonCan && mode !== 'edit') out.push({ id: 'json', label: jsonRaw ? t('格式化显示') : t('查看原文'), icon: 'code', onSelect: () => (jsonRaw = !jsonRaw) });
       }
-      // 带语言的代码块上色（与编辑态同一套解析器与配色）：有这种块才懒加载高亮模块
-      const codes = [...el.querySelectorAll('pre:not(.indented) > code[class*="language-"]:not([data-hl])')];
-      if (codes.length) import('../../lib/mdeditor/hl.js').then((m) => { for (const c of codes) m.highlightPre(c); }).catch(() => {});
-    });
+    }
+    if (out.length) out.push({ sep: true });
+    const ce = curEnc;
+    out.push({ id: 'enc', label: t('编码'), icon: 'encoding', detail: ce ? encLabel(ce.encoding, ce.bom) : '', submenu: { title: t('通过编码重新打开'), items: () =>
+      ENCODINGS.map((x) => ({ id: 'enc:' + x.value, label: x.label, checked: curEnc?.encoding === x.value, onSelect: () => reopenAs(x.value) })) } });
+    out.push({ id: 'copyAll', label: t('复制全文'), icon: 'copy', onSelect: () => { cv?.flush(); P.copyText(content).then((ok) => showToast(ok ? t('已复制') : t('复制失败'))); } });
+    return out;
+  }
+
+  // —— 向外框声明顶栏 ——
+  $effect(() => viewer.declare({
+    title: () => cur.name,
+    dragItem: () => cur,
+    subtitle: '',                 // 不要外框默认的画廊计数（副标题是保存状态 / 文件夹，见 subHead）
+    subtitleSnippet: subHead,
+    barEnd: barEndSnip,
+    onBack: P.back,
+    tools: docTools,
+    menu: docMenu,
+    keys: docKeys,
+  }));
+  // 恢复 / 合并了草稿：常驻一条提示，直到保存或换篇（原 .doc-restored）
+  $effect(() => {
+    if (!restored || stale || conflict) return;
+    const h = viewer.toast(restored === 'merged' ? t('已把未保存的草稿与别处的新修改合并') : t('已恢复未保存草稿'), { ms: 0 });
+    return () => h.close();
   });
 
-  async function copyText(text) {
-    try { await navigator.clipboard.writeText(text); return true; } catch {}
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
-    document.body.appendChild(ta);
-    ta.select();
-    let ok = false;
-    try { ok = document.execCommand('copy'); } catch {}
-    ta.remove();
-    return ok;
-  }
-
-  // 脚注跳转：点上标 → 滚到文末对应条目；条目里的 ↩ → 回到刚才点的那个引用处
-  //（同一脚注被引用多次时回到点过的那一处，没点过就回第一处）。落点闪一下，找得到自己跳到了哪儿。
-  let lastFnRef = null;
-  function jumpFootnote(a) {
-    const id = a.dataset.fn || '';
-    const esc = window.CSS?.escape ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&');
-    const q = (sel) => mdEl?.querySelector(sel.replace('$', () => esc));
-    let dest;
-    if (a.classList.contains('fn-back')) {
-      dest = lastFnRef?.isConnected && lastFnRef.dataset.fn === id ? lastFnRef : q('sup.fn-ref a[data-fn="$"]');
-    } else {
-      lastFnRef = a;
-      dest = q('section.footnotes li[data-fn="$"]');
-    }
-    if (!dest) return;
-    dest.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    dest.classList.remove('fn-flash');
-    void dest.offsetWidth;                    // 重触发动画（连点同一处）
-    dest.classList.add('fn-flash');
-    setTimeout(() => dest.classList.remove('fn-flash'), 1300);
-  }
-
-  function mdClick(e) {
-    const cp = e.target.closest('.doc-fence-copy');
-    if (cp) {
-      e.stopPropagation();
-      copyText(cp.closest('pre')?.querySelector('code')?.textContent || '');
-      cp.textContent = t('已复制');
-      setTimeout(() => (cp.textContent = t('复制')), 1200);
-      return;
-    }
-    const fn = e.target.closest('sup.fn-ref a, a.fn-back');
-    if (fn) { e.preventDefault(); jumpFootnote(fn); return; }
-    const a = e.target.closest('a');
-    if (!a) return;
-    if (a.classList.contains('wk')) {
-      e.preventDefault();
-      const name = a.dataset.wk || '', head = a.dataset.head || '';
-      if (!name) { if (head) scrollToHeading(head); return; }
-      resolveWiki(name, head);
-      return;
-    }
-    const href = a.getAttribute('href') || '';
-    if (!href || /^(https?:|mailto:|data:|blob:|tel:)/i.test(href) || href.startsWith('/')) return;   // 外链/已改写的站内 URL 放行
-    if (href.startsWith('#')) { e.preventDefault(); let h = href.slice(1); try { h = decodeURIComponent(h); } catch {} scrollToHeading(h); return; }
-    const [p, h] = splitHref(href);
-    if (MD_EXT_RE.test(p)) {
-      e.preventDefault();
-      openNote(joinRel(dirOf(cur.saveTarget?.rel || ''), p), h);
-    }
-  }
-
-  // —— Live Preview / 源码编辑器（CM6，懒加载 chunk；同一实例双模切换）——
-  let edEl = $state(null);
-  let editor = null, edFor = null;   // 编辑器句柄非响应式；edFor=绑定的文件键
-  const wantEditor = $derived(isMd && !loading && !loadError && (mode === 'live' || mode === 'source'));
-
-  function destroyEditor() { try { editor?.destroy(); } catch {} editor = null; edFor = null; }
-
-  // 外链：桌面壳显式交系统浏览器（window.open 在壳里靠 setWindowOpenHandler 兜底，
-  // 语义含混且非 http 协议会被静默 deny）；网页保持新标签。
-  function openExt(url) {
-    if (isNativeDesktop() && /^https?:/i.test(url)) { desktopOpenExternal(url); return; }
-    window.open(url, '_blank', 'noopener');
-  }
-  // 笔记里的附件（图/PDF/音视频…）：进应用内统一查看器（沿用当前宿主：全屏或 dock 内嵌），
-  // 不再 window.open 裸 URL——桌面壳里那会打开系统浏览器（bridge-workspace:// 则被静默吞掉）。
-  function openAttachment(rel) {
-    const st = cur.saveTarget || {};
-    const desc = st.origin === 'local'
-      ? { origin: 'local', rel, name: rel.split('/').pop() }
-      : { origin: 'cloud', rel, name: rel.split('/').pop(), ws: st.ws || '', nativeLocation: st.nativeLocation || '' };
-    openPreview(desc, 0, { host: preview.host });
-  }
-
-  function openRelHref(href) {
-    const [p, h] = splitHref(href);
-    if (!p) { if (h && !editor?.scrollToHeading(h)) showToast(t('找不到标题「{name}」', { name: h })); return; }   // [x](#标题)：本文内跳
-    if (MD_EXT_RE.test(p)) { openNote(joinRel(dirOf(cur.saveTarget?.rel || ''), p), h); return; }
-    if (/^(https?:|mailto:|tel:)/i.test(p)) { openExt(p); return; }
-    const hit = links?.outgoing?.find((o) => o.path && o.name.toLowerCase() === p.toLowerCase());
-    openAttachment(hit ? hit.path : joinRel(dirOf(cur.saveTarget?.rel || ''), p));
-  }
-
-  $effect(() => {
-    const want = wantEditor, el = edEl, m = mode, key = draftKey, ro = !editable;
-    if (!want || !el) { destroyEditor(); return; }
-    let gone = false;
-    (async () => {
-      const mod = await import('../../lib/mdeditor/index.js');
-      if (gone || !edEl) return;
-      if (editor && edFor === key) {
-        editor.setMode(m === 'live' ? 'live' : 'source');
-        embedSig = untrack(() => embedSigOf(content));   // LP 刚按当前解析整篇建过
-        if (m === 'live') noteTooBig(mod);
-        if (pendingScroll) { pendingScroll = false; applyScroll(); }
-        flushEdWaiters();
-        return;
-      }
-      destroyEditor();
-      editor = mod.createMdEditor({
-        parent: el,
-        doc: untrack(() => content),
-        mode: m === 'live' ? 'live' : 'source',
-        readOnly: ro,
-        onChange: (text) => { content = text; },
-        onSave: () => save(),
-        onNavigate: (name, head) => {
-          if (name) resolveWiki(name, head);
-          else if (head && !editor?.scrollToHeading(head)) showToast(t('找不到标题「{name}」', { name: head }));
-        },
-        openLink: (url) => openExt(url),
-        openRel: openRelHref,
-        resolveUrl: embedUrl,
-        resolveAlts: embedAlts,         // ![[图]] 主地址是猜的时候的备选（ImageWidget 加载失败按序换）
-        renderMd: (src) => renderObsMarkdown(src, { embedUrl, embedAlts }),
-        tailEl: () => tailEl,
-        linkNames: () => linkNames(),   // [[ 补全名单（complete.js）
-        readNote,                       // [[笔记#标题 补全取那篇笔记的原文
-        saveAttachment,                 // 粘贴/拖入/选择的图片与文件存成附件（mdeditor/attach.js）
-        linkExisting,                   // 拖进来的是库里已有的文件：直接写链接不复制
-      });
-      embedSig = untrack(() => embedSigOf(content));
-      if (m === 'live') noteTooBig(mod);
-      if (!ro) linkNames();             // 进编辑就预取：补全首弹不等网络，新写的链接/嵌入点开也认得
-      edFor = key;
-      if (!takeJumpHead() && pendingScroll) { pendingScroll = false; applyScroll(); }   // 双链跳标题优先于保进度
-      flushEdWaiters();
-    })();
-    return () => { gone = true; };
-  });
-
-  // —— 编辑态的 ![[嵌入]] 跟上异步到货的解析数据 ——
-  // 编辑器建好时出链索引/名单常常还没到（mdlinks 几百毫秒，正文走本地协议几十毫秒就到），LP 只在建的那一刻
-  // 解析一次地址：到货不通知的话图一直停在占位/兜底地址上，要等聚焦或改字才重解析。只在嵌入地址真变了时
-  // 才让 LP 整篇重建一次（比对正文里所有 ![[图]] 的解析结果），大文档不白重建
-  let embedSig = '';
-  function embedSigOf(text) {
-    let s = '';
-    for (const m of String(text).matchAll(/!\[\[([^[\]\n]+?)\]\]/g)) s += (embedUrl(m[1].split(/[|#]/)[0].trim(), true) ?? '') + '\n';
-    return s;
-  }
-  function refreshEmbeds() {
-    if (!editor || edFor !== draftKey || mode !== 'live') return;
-    const sig = embedSigOf(content);
-    if (sig === embedSig) return;
-    embedSig = sig;
-    editor.refresh?.();
-  }
-  $effect(() => { links; linksPending; untrack(refreshEmbeds); });
-
-  // 文档超过 LP 的上限（mdeditor LP_MAX）时 LP 不做任何装饰、只剩源码——给一句提示，免得以为渲染坏了
-  let tooBigFor = '';
-  function noteTooBig(mod) {
-    if (!mod.LP_MAX || untrack(() => content).length <= mod.LP_MAX || tooBigFor === draftKey) return;
-    tooBigFor = draftKey;
-    showToast(t('文档过大，已关闭实时预览'));
-  }
-
-  // 等编辑器建好（阅读态里粘贴/拖进图片：先切到编辑态，编辑器是懒加载的）
-  const edWaiters = [];
-  function flushEdWaiters() { while (edWaiters.length) edWaiters.shift()(); }
-  function whenEditor() {
-    if (editor && edFor === draftKey) return Promise.resolve(editor);
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(null), 8000);
-      edWaiters.push(() => { clearTimeout(timer); resolve(editor && edFor === draftKey ? editor : null); });
-    });
-  }
-
-  // —— 阅读态插图：粘贴 / 拖入文件 → 切到编辑态，落在对应位置（Obsidian 阅读视图不能插图，这里直接替用户切过去；
-  // 以前阅读态对粘贴/拖入毫无反应，拖放还冒泡给外层面板，看上去就是「插图失败」）——
-  const filesOf = (dt) => (dt?.files?.length ? [...dt.files] : [...(dt?.items || [])].filter((it) => it.kind === 'file').map((it) => it.getAsFile()).filter(Boolean));
-  const hasFiles = (dt) => [...(dt?.types || [])].includes('Files');
-  // 阅读态 y（相对 doc-scroll 内容顶）→ 源码位置；映射不了就文末
-  function readPos(clientY) {
-    const sc = docScrollEl, m = sc && readMap();
-    if (!m) return null;
-    const y = clientY == null ? sc.scrollTop + sc.clientHeight / 2 : sc.scrollTop + clientY - sc.getBoundingClientRect().top;
-    return m.toSrc(y)?.pos ?? null;
-  }
-  async function insertFromRead(files, pos, pasted) {
-    if (!editable) { showToast(t('此文档不可写')); return; }
-    // 额外授权位置（桌面壳 loc-*）存不了附件（saveAttachment 必然抛错）：当场说清楚，别先切到编辑态再报失败
-    const st = cur.saveTarget;
-    if (st?.origin === 'cloud' && nativeLocLocalOnly(st.nativeLocation)) {
-      showToast(t('插入失败：{reason}', { reason: t('这个位置暂不支持插入附件') }));
-      return;
-    }
-    setMdMode('live');
-    const ed = await whenEditor();
-    if (!alive) return;
-    if (!ed?.insertFiles?.(files, { pos, pasted })) showToast(t('插入失败：{reason}', { reason: files[0]?.name || '' }));
-  }
-  function readDragOver(e) {
-    if (!isMd || !editable || !hasFiles(e.dataTransfer)) return;
-    e.preventDefault();
-    try { e.dataTransfer.dropEffect = 'copy'; } catch {}
-  }
-  function readDrop(e) {
-    if (!isMd || !hasFiles(e.dataTransfer)) return;
-    const files = filesOf(e.dataTransfer);
-    if (!files.length) return;
-    e.preventDefault();
-    e.stopPropagation();   // 别再冒泡到外层（工作空间/对话的拖放上传）
-    insertFromRead(files, readPos(e.clientY), false);
-  }
-  function readPaste(e) {
-    const cd = e.clipboardData;
-    const files = filesOf(cd);
-    if (!isMd || !files.length || (cd.getData('text/plain') || '').trim()) return;   // 同编辑态：剪贴板带文字时让文字优先
-    e.preventDefault();
-    insertFromRead(files, readPos(null), true);
-  }
-  $effect(() => () => {
-    // 关查看器（没有浮层可收时的 Esc、安卓返回都直接卸载组件，绕过 guardDirty）：停笔不到 1.2s、
-    // 自动保存还没触发的内容当场补存，不能只留在内存草稿里
-    // （卸载后别读派生量 editable：直接按当前文档的保存目标判断）
-    const c = topItem(), st = c?.saveTarget;
-    if (st && !IS_SHARE && content !== original && !conflict && (st.origin !== 'local' || hasLocalWrite())) saveDoc(c, content, true, original);
-    alive = false; destroyEditor(); loadCtrl?.abort(); clearTimeout(linksT); clearTimeout(statsT); flushEdWaiters();
-  });   // 组件卸载兜底：编辑器销毁 + 在途加载掐断（在途的写照常发完，见 saveDoc）
+  expose(createDocLinks(P));
+  expose(createDocAttach(P));
+  expose(createDocRead(P));
+  expose(createDocEditor(P));
 
   // —— 属性面板（阅读态只读；编辑态的可写面板在 mdeditor/props.js，类型判定共用 obsmd.propKind）——
   const chipText = (v) => (v && typeof v === 'object' ? JSON.stringify(v) : String(v));
@@ -1167,49 +610,50 @@
   }
 </script>
 
-<div class="doc-root">
-  <header class="doc-head">
-    <button class="doc-back" aria-label={t('返回')} onclick={back}>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 5.5 8 12l6.5 6.5"/></svg>
-    </button>
-    <div class="doc-title-wrap">
-      <span class="doc-title" use:dragOut={() => previewDragSrc(cur)}>{cur.name}</span>
-      {#if status}
-        {#key status.kind}
-          {#if status.kind === 'dirty'}
-            <!-- 未保存：点一下立刻存（md 也会在停笔 1.2s 后自动存） -->
-            <button class="doc-sub" data-kind="dirty" onclick={() => save()}><i class="doc-sub-dot"></i><span class="doc-sub-t">{status.text}</span></button>
-          {:else}
-            <span class="doc-sub" data-kind={status.kind}>
-              {#if status.kind === 'busy'}<i class="doc-sub-spin"></i>
-              {:else if status.kind === 'ok'}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>
-              {:else if status.kind === 'warn'}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8.5v4.5M12 16.5h.01"/><circle cx="12" cy="12" r="9"/></svg>
-              {/if}<span class="doc-sub-t">{status.text}</span>
-            </span>
-          {/if}
-        {/key}
+<!-- 顶栏副标题（交给外框顶栏渲染）：保存状态优先，平时显示所在文件夹 -->
+{#snippet subHead()}
+  {#if status}
+    {#key status.kind}
+      {#if status.kind === 'dirty'}
+        <!-- 未保存：点一下立刻存（md 也会在停笔 1.2s 后自动存） -->
+        <button class="doc-sub" data-kind="dirty" onclick={() => P.save()}><i class="doc-sub-dot"></i><span class="doc-sub-t">{status.text}</span></button>
+      {:else}
+        <span class="doc-sub" data-kind={status.kind}>
+          {#if status.kind === 'busy'}<i class="vw-spin doc-sub-spin"></i>
+          {:else if status.kind === 'ok'}<VIcon name="check" size={12} stroke={2.4} />
+          {:else if status.kind === 'warn'}<VIcon name="error" size={12} stroke={2} />
+          {/if}<span class="doc-sub-t">{status.text}</span>
+        </span>
       {/if}
+    {/key}
+  {/if}
+  {#if encText}<span class="doc-sub doc-sub-enc" class:solo={!status}>{encText}</span>{/if}
+{/snippet}
+
+<!-- 顶栏自定义区（交给外框）：md 的阅读 / 编辑 / 源码三段；纯文本有改动时的保存钮 -->
+{#snippet barEndSnip()}
+  {#if isMd}
+    <div class="doc-seg">
+      <span class="doc-seg-cap" style:transform="translateX({mode === 'live' ? '100%' : mode === 'source' ? '200%' : '0'})"></span>
+      <button class:on={mode === 'preview'} onclick={() => setMdMode('preview')}>{t('阅读')}</button>
+      <button class:on={mode === 'live'} onclick={() => setMdMode('live')}>{t('编辑')}</button>
+      <button class:on={mode === 'source'} onclick={() => setMdMode('source')}>{t('源码')}</button>
     </div>
-    {#if isMd}
-      <div class="doc-seg">
-        <span class="doc-seg-cap" style:transform="translateX({mode === 'live' ? '100%' : mode === 'source' ? '200%' : '0'})"></span>
-        <button class:on={mode === 'preview'} onclick={() => setMdMode('preview')}>{t('阅读')}</button>
-        <button class:on={mode === 'live'} onclick={() => setMdMode('live')}>{t('编辑')}</button>
-        <button class:on={mode === 'source'} onclick={() => setMdMode('source')}>{t('源码')}</button>
-      </div>
-    {/if}
-    {#if editable && isText && !isMd && dirty && !conflict}
-      <!-- 纯文本文件不自动保存：有改动时给一个文字按钮（md 自动保存，不需要） -->
-      <button class="doc-savebtn" disabled={saving} onclick={() => save()}>{t('保存')}</button>
-    {/if}
-  </header>
+  {/if}
+  {#if editable && isText && !isMd && dirty && !conflict}
+    <!-- 纯文本文件不自动保存：有改动时给一个文字按钮（md 自动保存，不需要） -->
+    <button class="doc-savebtn" disabled={P.saving} onclick={() => P.save()}>{t('保存')}</button>
+  {/if}
+{/snippet}
+
+<div class="doc-root">
   {#if conflict}
     <div class="doc-notice warn" role="alert">
       <svg class="doc-notice-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8.5v4.5M12 16.5h.01"/><circle cx="12" cy="12" r="9"/></svg>
       <span class="doc-notice-t">{t('这篇在别处被修改了，和你没保存的改动冲突')}</span>
       <span class="doc-notice-acts">
-        <button class="pri" onclick={keepMine}>{t('保留我的')}</button>
-        <button onclick={takeTheirs}>{t('用最新版')}</button>
+        <button class="pri" onclick={P.keepMine}>{t('保留我的')}</button>
+        <button onclick={P.takeTheirs}>{t('用最新版')}</button>
       </span>
     </div>
   {:else if stale}
@@ -1221,28 +665,47 @@
         <button onclick={dropStale}>{t('丢弃')}</button>
       </span>
     </div>
+  {:else if trunc && !loading}
+    <div class="doc-notice" role="status">
+      <span class="doc-notice-ic"><VIcon name="info" size={17} /></span>
+      <span class="doc-notice-t">{trunc.total ? t('文件较大，仅显示前 {shown}（共 {total}），不可编辑', { shown: fmtBytes(trunc.shown), total: fmtBytes(trunc.total) }) : t('仅显示前 {shown}，不可编辑', { shown: fmtBytes(trunc.shown) })}</span>
+      {#if viewer.canDownload()}
+        <span class="doc-notice-acts"><button onclick={() => viewer.download()}>{t('下载完整文件')}</button></span>
+      {/if}
+    </div>
   {/if}
 
+  {#if isMd && mode === 'preview' && viewer.touch}
+    <FindBar bind:this={P.findBar} open={P.fOpen} bind:query={P.fQuery} current={P.fCur} total={P.fTotal} caseSensitive={P.fCase} touch
+      onquery={(q) => P.mdSearch(q)} onstep={P.mdStep} oncase={P.mdCase} onclose={P.closeMdFind} />
+  {/if}
   <div class="doc-body">
+    {#if isMd && mode === 'preview' && !viewer.touch}
+      <FindBar bind:this={P.findBar} open={P.fOpen} bind:query={P.fQuery} current={P.fCur} total={P.fTotal} caseSensitive={P.fCase}
+        onquery={(q) => P.mdSearch(q)} onstep={P.mdStep} oncase={P.mdCase} onclose={P.closeMdFind} />
+    {/if}
     {#if loading}
-      <div class="doc-center"><span class="doc-spin"></span></div>
+      <ViewerState kind="loading" />
     {:else if loadError}
-      <div class="doc-center doc-err"><p>{t('加载失败')}</p><button onclick={load}>{t('重试')}</button></div>
+      <ViewerState kind="error" icon="page" title={t('加载失败')} onRetry={load} />
     {:else if !isText}
-      <div class="doc-center"><p class="doc-ph-name">{cur.name}</p><p>{t('该类型预览即将到来')}</p>{#if cur.downloadHref}<a class="doc-dl" href={cur.downloadHref} download={cur.name} onclick={(e) => interceptAppDownload(e, { url: cur.downloadHref, name: cur.name })}>{t('下载查看')}</a>{/if}</div>
+      <!-- 没有内嵌查看器的类型：文件名 + 下载（外框 ⋮ 里还有打开方式 / 分享 / 文件信息） -->
+      <!-- 嗅过是二进制的（无扩展名 / 不认识的）：「无法预览」+ 下载 + 以文本方式打开（只读硬解） -->
+      <ViewerState kind="unsupported" title={sniffKind === 'bin' ? t('无法预览') : ''} detail={cur.name}
+        actions={cur.url ? [{ label: t('以文本方式打开'), onClick: forceText }] : []} />
     {:else if isMd && mode === 'preview'}
-      <div class="doc-scroll" bind:this={docScrollEl}>
+      <div class="doc-scroll" bind:this={docScrollEl} tabindex="-1">
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-        <div class="doc-page" bind:this={pageEl} onclick={mdClick} ondragover={readDragOver} ondrop={readDrop} onpaste={readPaste}>
-          {#if note?.props?.length}
-            <section class="doc-props" class:gap={/^[ \t]*\r?\n/.test(note.body)}>
-              <button class="doc-props-h" onclick={(e) => { e.stopPropagation(); propsOpen = !propsOpen; }}>
-                <svg class="doc-chev" class:closed={!propsOpen} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
-                {t('笔记属性')}<span class="doc-props-n">{note.props.length}</span>
+        <div class="doc-page" bind:this={P.pageEl} onclick={P.mdClick} ondragover={P.readDragOver} ondrop={P.readDrop} onpaste={P.readPaste}>
+          {#if P.note?.props?.length}
+            <section class="doc-props" class:gap={/^[ \t]*\r?\n/.test(P.note.body)}>
+              <button class="doc-props-h" onclick={(e) => { e.stopPropagation(); P.propsOpen = !P.propsOpen; }}>
+                <VIcon name="chev" size={14} class={P.propsOpen ? 'doc-chev' : 'doc-chev closed'} />
+                {t('笔记属性')}<span class="doc-props-n">{P.note.props.length}</span>
               </button>
-              {#if propsOpen}
+              {#if P.propsOpen}
                 <div class="doc-props-tbl sel-text">
-                  {#each note.props as p (p.key)}
+                  {#each P.note.props as p (p.key)}
                     <div class="doc-prop">
                       <div class="doc-prop-k">{@html PROP_ICONS[propKind(p)] || PROP_ICONS.text}<span>{p.key}</span></div>
                       <div class="doc-prop-v">
@@ -1267,20 +730,26 @@
             </section>
           {/if}
 
-          <div class="doc-md sel-text" bind:this={mdEl}>{#each mdBlocks as b}{@html b}{/each}</div>
-          {#if mdRendering}<div class="doc-rendering"><span class="doc-spin"></span></div>{/if}
+          <div class="doc-md sel-text" bind:this={P.mdEl}>{#each P.mdBlocks as b}{@html b}{/each}</div>
+          {#if P.mdRendering}<div class="doc-rendering"><span class="vw-spin" style:--s="20px"></span></div>{/if}
 
           <!-- 尾栏落位点：阅读态把共用的 .doc-tail 收编到这儿（编辑态则由 CM 文末 widget 收编） -->
-          <div class="doc-tailhost" bind:this={tailHost}></div>
+          <div class="doc-tailhost" bind:this={P.tailHost}></div>
         </div>
       </div>
     {:else if isMd}
       <!-- 编辑（Live Preview）/ 源码：CM6 编辑器，懒加载；容器常驻由 effect 填充。
            格式工具全在编辑器自带的选中浮条 + 右键菜单里（mdeditor/menu.js），无底部工具栏 -->
-      <div class="doc-cm" bind:this={edEl}></div>
+      <div class="doc-cm" bind:this={P.edEl}></div>
+    {:else if showTable}
+      <!-- CSV / TSV：表格（冻结表头 + 行列虚拟滚动），⋮ / 顶栏可切原文 -->
+      {#key draftKey}<TableView bind:this={tv} text={content} name={cur.name} />{/key}
     {:else}
-      <textarea class="doc-edit" bind:value={content} spellcheck="false" autocapitalize="off" autocomplete="off"
-        placeholder={editable ? '' : t('（只读）')} readonly={!editable}></textarea>
+      <!-- 纯文本 / 代码 / 日志 / JSON：CM6 只读查看（行号、高亮、查找、跳行、换行、字号），编辑 = 同一实例放开只读 -->
+      {#key draftKey}
+        <CodeView bind:this={cv} text={shown} name={cur.name} {lang} editing={mode === 'edit'} bind:wrap log={isLog}
+          eol={curEnc?.eol || '\n'} onchange={(s) => (content = s)} />
+      {/key}
     {/if}
   </div>
 
@@ -1288,95 +757,80 @@
        .doc-tailhost，编辑态由 CM 文末块 widget（mdeditor/tail.js）收编，两边观感天然一致。
        故意常驻在模式分支之外：分支切换时 Svelte 先换 DOM 后跑 effect，若归分支所有会在
        编辑器销毁前被摘走，留给 CM 一个悬空节点。 -->
-  <div class="doc-tail" bind:this={tailEl} hidden>
+  <div class="doc-tail" bind:this={P.tailEl} hidden>
     {#if isMd && !loading && !loadError}
-      {#if blCount || outLinks.length}
+      {#if P.blCount || P.outLinks.length}
         <section class="doc-links">
-          {#if links?.backlinks?.length}
+          {#if P.links?.backlinks?.length}
             <div class="doc-lk-h">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1.5 1.5"/><path d="M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1.5-1.5"/></svg>
-              {t('反向链接')}<span class="doc-lk-n">{blCount}</span>
+              <VIcon name="link" size={14} />
+              {t('反向链接')}<span class="doc-lk-n">{P.blCount}</span>
             </div>
             <div class="doc-bls">
-              {#each links.backlinks as b (b.path)}
-                <button class="doc-bl" onclick={(e) => { e.stopPropagation(); openNote(b.path); }}>
+              {#each P.links.backlinks as b (b.path)}
+                <button class="doc-bl" onclick={(e) => { e.stopPropagation(); P.openNote(b.path); }}>
                   <div class="doc-bl-name">{b.name}{#if b.count > 1}<span class="doc-bl-n">{b.count}</span>{/if}</div>
                   {#each b.excerpts as x}<div class="doc-bl-x">{@html blExcerpt(x)}</div>{/each}
                 </button>
               {/each}
             </div>
           {/if}
-          {#if outLinks.length}
+          {#if P.outLinks.length}
             <div class="doc-lk-h">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M9 7h8v8"/></svg>
-              {t('出链')}<span class="doc-lk-n">{outLinks.length}</span>
+              <VIcon name="external" size={14} />
+              {t('出链')}<span class="doc-lk-n">{P.outLinks.length}</span>
             </div>
             <div class="doc-outs">
-              {#each outLinks as o (o.name)}
-                <button class="doc-out" class:dead={!o.path} onclick={(e) => { e.stopPropagation(); resolveWiki(o.name); }}>{o.name}</button>
+              {#each P.outLinks as o (o.name)}
+                <button class="doc-out" class:dead={!o.path} onclick={(e) => { e.stopPropagation(); P.resolveWiki(o.name); }}><span class="doc-out-t">{o.name}</span></button>
               {/each}
             </div>
           {/if}
         </section>
       {/if}
-      {#if stats}
-        <div class="doc-stats">{t('{n} 个词', { n: stats.words.toLocaleString(locale()) })} · {t('{n} 个字符', { n: stats.chars.toLocaleString(locale()) })}{#if links?.backlinks?.length}{' · '}{t('{n} 条反向链接', { n: links.backlinks.length })}{/if}</div>
+      {#if P.stats}
+        <div class="doc-stats">{t('{n} 个词', { n: P.stats.words.toLocaleString(locale()) })} · {t('{n} 个字符', { n: P.stats.chars.toLocaleString(locale()) })}{#if P.links?.backlinks?.length}{' · '}{t('{n} 条反向链接', { n: P.links.backlinks.length })}{/if}</div>
       {/if}
     {/if}
   </div>
 
-  {#if restored && !stale && !conflict}<div class="doc-restored">{restored === 'merged' ? t('已把未保存的草稿与别处的新修改合并') : t('已恢复未保存草稿')}</div>{/if}
-  {#if toast}<div class="doc-toast">{toast}</div>{/if}
 </div>
 
 <style>
-  /* 配色令牌：与 mdeditor/editor.css 的 .mde 同名同值（阅读态/编辑态观感必须一致，改色两边一起改）。
-     Anthropic/Claude 象牙白暖调：纸面 #faf9f5、字 #141413、强调 Claude 珊瑚 #d97757。 */
+  /* 配色令牌 --md-* 在 lib/doctheme.css（与编辑态 .mde、Office、PDF 查看器共用一份，跟随全站明暗：
+     亮＝Claude 象牙白、暗＝claude.ai 深色暖墨）。本组件不写死纸面颜色，叠加深浅用 rgba(var(--md-ink), α)。 */
   .doc-root {
-    --md-bg: #faf9f5; --md-bg-2: #f3f1eb; --md-bg-3: #eae7df; --md-panel: #fffefb;
-    --md-line: #e7e4db; --md-line-2: #d6d2c6;
-    --md-fg: #141413; --md-fg-2: #5f5e59; --md-fg-3: #8a8983; --md-fg-4: #b4b2aa;
-    --md-accent: #d97757; --md-accent-deep: #b5532f; --md-accent-soft: rgba(217, 119, 87, .16); --md-accent-tint: rgba(217, 119, 87, .085);
-    --md-link: #2f6fbf; --md-mark: rgba(235, 196, 98, .42); --md-math: #3f7a5a; --md-danger: #c2472f;
-    --md-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    --md-shadow-sm: 0 8px 24px rgba(70, 56, 34, .14), 0 1px 4px rgba(70, 56, 34, .06), 0 0 0 .5px rgba(20, 20, 19, .07);
-    --md-ease: cubic-bezier(.2, .8, .2, 1);
     position: absolute; inset: 0; background: var(--md-bg); color: var(--md-fg); display: flex; flex-direction: column;
     padding-bottom: var(--kb, 0px);
-    color-scheme: light;   /* 纸面恒为象牙白：原生控件/滚动条按浅色画，不继承 app 深色主题的 :root 声明（同 editor.css .mde） */
   }
 
-  /* —— 顶栏：返回圆钮 + 文件名/状态两行 + 模式切换。整条纸面灰阶，只有冲突用警示色 —— */
-  .doc-head { flex: none; display: flex; align-items: center; gap: 10px; padding: max(var(--pv-pad-y, 8px), var(--sat)) 12px var(--pv-pad-y, 8px) 8px;
-    background: var(--md-bg); box-shadow: inset 0 -.5px 0 rgba(20, 20, 19, .12); }
-  .doc-back { width: 36px; height: 36px; border-radius: 50%; display: flex; align-items: center; justify-content: center; flex: none;
-    color: var(--md-fg); background: rgba(20, 20, 19, .045); transition: background var(--mo-tap, 90ms), transform var(--mo-tap, 90ms); }
-  .doc-back svg { width: 19px; height: 19px; margin-left: -1px; }
-  @media (hover: hover) { .doc-back:hover { background: rgba(20, 20, 19, .075); } }
-  .doc-back:active { background: rgba(20, 20, 19, .1); transform: scale(.94); }
-  .doc-title-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 1px; }
-  .doc-title { max-width: 100%; font-size: 15px; font-weight: 600; line-height: 1.25; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; letter-spacing: -.15px; }
+  /* —— 顶栏由外框（kit ViewerBar）画；这里只剩交给它渲染的副标题（保存状态）与自定义区（三段 / 保存钮）。
+     这些元素写在本组件的 snippet 里，作用域样式照样生效。整条纸面灰阶，只有冲突用警示色 —— */
   .doc-sub { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-width: 0; padding: 0; border: 0; background: none;
-    font: inherit; font-size: 11.5px; line-height: 1.3; color: var(--md-fg-3); letter-spacing: .1px; text-align: left; animation: docsub .18s ease both; }
-  .doc-sub svg { width: 12px; height: 12px; flex: none; }
+    font: inherit; font-size: 12px; line-height: 1.3; color: var(--md-fg-3); letter-spacing: .1px; text-align: left; animation: docsub var(--mo-quick) var(--ea-decel) both; }
   .doc-sub-t { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .doc-sub[data-kind='dirty'] { color: var(--md-fg-2); cursor: pointer; }
   .doc-sub[data-kind='warn'] { color: var(--md-danger); }
   .doc-sub-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--md-accent); flex: none; }
-  .doc-sub-spin { width: 9px; height: 9px; box-sizing: border-box; border-radius: 50%; border: 1.5px solid rgba(20, 20, 19, .16); border-top-color: var(--md-fg-2);
-    flex: none; animation: docspin .7s linear infinite; }
+  .doc-sub-spin { --s: 10px; }
+  /* 编码 / 换行（何时显示见 encText）：跟在保存状态后面，用中点隔开；单独出现时不带点；窄了先省略自己 */
+  .doc-sub-enc { display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+  .doc-sub-enc:not(.solo)::before { content: '·'; margin-right: 5px; }
   @keyframes docsub { from { opacity: 0; transform: translateY(2px); } }
 
-  /* 阅读/编辑/源码 三段切换：暖灰轨道 + 白色滑帽 */
+  /* 阅读/编辑/源码 三段切换：暖灰轨道 + 滑帽（亮白 / 暗里抬一级的暖灰） */
   /* 三段等宽（grid 1fr）：滑帽固定 1/3 宽，英文三段字长不一（Read/Edit/Source）时也对得齐 */
-  .doc-seg { position: relative; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; background: rgba(20, 20, 19, .055); border-radius: 999px; padding: 2px; flex: none; }
-  .doc-seg-cap { position: absolute; top: 2px; left: 2px; width: calc(33.333% - 1.4px); height: calc(100% - 4px); background: #fff; border-radius: 999px;
-    box-shadow: 0 1px 2px rgba(70, 56, 34, .12), 0 2px 8px rgba(70, 56, 34, .06), 0 0 0 .5px rgba(20, 20, 19, .07); transition: transform var(--mo-quick, 200ms) var(--md-ease); }
+  .doc-seg { position: relative; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; background: rgba(var(--md-ink), .06); border-radius: 999px; padding: 2px; flex: none; }
+  .doc-seg-cap { position: absolute; top: 2px; left: 2px; width: calc(33.333% - 1.4px); height: calc(100% - 4px); background: var(--md-thumb); border-radius: 999px;
+    box-shadow: var(--md-shadow-thumb); transition: transform var(--mo-quick, 200ms) var(--md-ease); }
   .doc-seg button { position: relative; z-index: 1; padding: 5px 12px; font-size: 12.5px; color: var(--md-fg-2); font-weight: 500; flex: 1 0 auto;
     border-radius: 999px; transition: color var(--mo-micro, 140ms); }
   .doc-seg button.on { color: var(--md-fg); font-weight: 600; }
   /* 英文（html[lang=en]，lib/i18n.js 设置）：等宽三段按最长的 Source 撑宽，收窄左右内边距给文件名腾位（窄屏/工作台侧栏）；中文不动 */
   :global(html[lang='en']) .doc-seg button { padding-left: 8px; padding-right: 8px; }
+  /* 触屏：段按钮视觉 30 高（轨道 34）、13px 字，命中区上下各扩 7px 到 44（外框顶栏 52 高，扩出去也还在栏内） */
+  :global(.vw-touch) .doc-seg button { padding-top: 7px; padding-bottom: 7px; font-size: 13px; line-height: 16px; }
+  :global(.vw-touch) .doc-seg button::after { content: ''; position: absolute; left: 0; right: 0; top: -7px; bottom: -7px; }
 
   /* CM6 编辑器容器（内部样式在 mdeditor/editor.css，全局注入防 Svelte 剪枝） */
   .doc-cm { position: absolute; inset: 0; }
@@ -1389,33 +843,36 @@
 
   /* 顶栏下方的提示条（与磁盘冲突 / 草稿没自动恢复）：内嵌在版面里，不浮在正文上 */
   .doc-notice { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 9px 12px 9px 14px;
-    font-size: 13px; line-height: 1.45; color: var(--md-fg); background: var(--md-panel); box-shadow: inset 0 -.5px 0 rgba(20, 20, 19, .12);
+    font-size: 13px; line-height: 1.45; color: var(--md-fg); background: var(--md-panel); box-shadow: inset 0 -.5px 0 rgba(var(--md-ink), .12);
     animation: docsub .2s ease both; }
-  .doc-notice.warn { background: #fbf1ec; }
+  .doc-notice.warn { background: var(--md-warn-bg); }
   .doc-notice-ic { width: 17px; height: 17px; flex: none; color: var(--md-fg-3); }
   .doc-notice.warn .doc-notice-ic { color: var(--md-danger); }
   .doc-notice-t { flex: 1 1 180px; min-width: 0; }
   .doc-notice-acts { display: inline-flex; gap: 6px; margin-left: auto; }
-  .doc-notice-acts button { padding: 5px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; color: var(--md-fg); background: rgba(20, 20, 19, .06);
+  .doc-notice-acts button { padding: 5px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; color: var(--md-fg); background: rgba(var(--md-ink), .07);
     transition: background var(--mo-tap, 90ms); }
   .doc-notice-acts button.pri { color: var(--md-bg); background: var(--md-fg); }
-  .doc-notice-acts button:active { background: rgba(20, 20, 19, .12); }
-  .doc-notice-acts button.pri:active { background: #33332f; }
+  .doc-notice-acts button:active { background: rgba(var(--md-ink), .13); }
+  .doc-notice-acts button.pri:active { background: color-mix(in srgb, var(--md-fg) 80%, var(--md-bg)); }
+  /* 触屏：提示条按钮视觉 28 高，命中区上下各扩 8px 到 44 */
+  :global(.vw-touch) .doc-notice-acts button { position: relative; }
+  :global(.vw-touch) .doc-notice-acts button::after { content: ''; position: absolute; left: -3px; right: -3px; top: -10px; bottom: -10px; }
 
   .doc-body { flex: 1; min-height: 0; position: relative; }
-  .doc-center { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: var(--md-fg-2); }
-  .doc-spin { width: 30px; height: 30px; border-radius: 50%; border: 3px solid rgba(20, 20, 19, .1); border-top-color: var(--md-accent); animation: docspin .8s linear infinite; }
-  @keyframes docspin { to { transform: rotate(360deg); } }
-  /* 分块渲染进行中：文末小转圈（正文已可读可滚，不挡内容） */
+  /* 分块渲染进行中：文末小转圈（kit .vw-spin；正文已可读可滚，不挡内容） */
   .doc-rendering { display: flex; justify-content: center; padding: 14px 0 6px; }
-  .doc-rendering .doc-spin { width: 20px; height: 20px; border-width: 2.5px; }
-  .doc-err button { padding: 7px 20px; border-radius: 999px; background: var(--md-accent); color: #fff; font-size: 14px; }
-  .doc-ph-name { font-weight: 600; color: var(--md-fg); }
-  .doc-dl { padding: 8px 20px; border-radius: 999px; background: var(--md-accent); color: #fff; font-size: 14px; }
 
   .doc-scroll { position: absolute; inset: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; }
-  .doc-edit { position: absolute; inset: 0; width: 100%; height: 100%; resize: none; border: 0; outline: none; background: var(--md-bg); color: var(--md-fg);
-    padding: 16px; font-family: var(--md-mono); font-size: 14px; line-height: 1.7; -webkit-overflow-scrolling: touch; caret-color: var(--md-accent); }
+  /* 滚动区可聚焦（tabindex=-1，键盘滚动用），整页不画焦点环 */
+  .doc-scroll:focus, .doc-scroll:focus-visible { outline: none; }
+  /* 触屏：脚注上标与脚注里的「↩」只有十来像素宽，用隐形 ::after 扩命中区（↩ 独占一处扩到 44；上标夹在正文里，扩到约 32，不压上下行） */
+  :global(.vw-touch) .doc-md :global(a.fn-back), :global(.vw-touch) .doc-md :global(sup.fn-ref a) { position: relative; }
+  :global(.vw-touch) .doc-md :global(a.fn-back::after) { content: ''; position: absolute; left: 50%; top: 50%; width: 44px; height: 44px; transform: translate(-50%, -50%); }
+  :global(.vw-touch) .doc-md :global(sup.fn-ref a::after) { content: ''; position: absolute; left: 50%; top: 50%; width: 30px; height: 32px; transform: translate(-50%, -50%); }
+  /* 查找命中：::highlight 只认少数属性，变量取不到原元素上的值，写死两档（暖黄 / 珊瑚，与 PDF、Word 快速预览一致） */
+  :global(::highlight(md-hit)) { background-color: rgba(235, 196, 98, .45); color: inherit; }
+  :global(::highlight(md-cur)) { background-color: rgba(217, 119, 87, .55); color: inherit; }
 
   .doc-page { max-width: 760px; margin: 0 auto; padding: 14px 20px 60px; --ts-sel: var(--md-accent-soft); }   /* 触屏选区锁定时正文仍用这个高亮色（lib/touchSelection.js） */
 
@@ -1429,8 +886,11 @@
   .doc-props.gap { margin-bottom: 33.52px; }
   .doc-props-h { display: flex; align-items: center; gap: 4px; font-size: 13px; color: var(--md-fg-3); font-weight: 550; padding: 6px 4px 6px 0; transition: color var(--mo-micro, 140ms); }
   .doc-props-h:active { color: var(--md-fg-2); }
-  .doc-chev { width: 14px; height: 14px; transition: transform .18s var(--md-ease); transform: rotate(90deg); }
-  .doc-chev.closed { transform: rotate(0deg); }
+  /* 触屏：「笔记属性」标题视觉约 30 高，命中区上下扩到 44、左右各多 8px（不改版面几何，切模式不跳） */
+  .doc-props-h { position: relative; }
+  :global(.vw-touch) .doc-props-h::after { content: ''; position: absolute; left: -8px; right: -8px; top: -9px; bottom: -9px; }
+  .doc-props-h :global(.doc-chev) { transition: transform var(--mo-quick, 200ms) var(--md-ease); transform: rotate(90deg); }
+  .doc-props-h :global(.doc-chev.closed) { transform: rotate(0deg); }
   .doc-props-n { margin-left: 2px; font-size: 11.5px; background: var(--md-bg-2); color: var(--md-fg-3); padding: 1px 7px; border-radius: 999px; }
   .doc-props-tbl { display: flex; flex-direction: column; gap: 1px; }
   /* 键名/值的文字盒照编辑态输入框：同字号、4px 6px 内边距、line-height normal（input 的默认），行高才一致 */
@@ -1441,13 +901,13 @@
   .doc-prop-v { flex: 1; min-width: 0; color: var(--md-fg); display: flex; flex-wrap: wrap; gap: 4px; align-items: center; word-break: break-word; }
   .doc-prop-txt { white-space: pre-wrap; padding: 4px 6px; line-height: normal; }
   .doc-prop-empty { color: var(--md-fg-4); padding: 4px 6px; line-height: normal; }
-  .doc-prop-json { font-family: var(--md-mono); font-size: 12.5px; color: #bc5215; background: rgba(188, 82, 21, .08); border-radius: 5px; padding: 2px 7px; word-break: break-all; }
+  .doc-prop-json { font-family: var(--md-mono); font-size: 12.5px; color: var(--md-json); background: var(--md-json-bg); border-radius: 5px; padding: 2px 7px; word-break: break-all; }
   .doc-chip { background: var(--md-bg-2); border-radius: 999px; padding: 2px 10px; font-size: 13px; word-break: break-all; }
   .doc-chip-tag { color: var(--md-accent-deep); background: var(--md-accent-tint); }
   /* 只读勾选框自绘（原生 disabled 态是一坨灰）；编辑态 .mde-pv-bool 是同一副框，改一处两边一起改 */
   .doc-prop-v input[type="checkbox"] {
     appearance: none; -webkit-appearance: none; width: 16px; height: 16px; margin: 4px 6px; border-radius: 5px;   /* margin 同编辑态 .mde-pv-bool */
-    border: 1.6px solid var(--md-line-2); background: #fff; position: relative; opacity: 1;
+    border: 1.6px solid var(--md-line-2); background: var(--md-field); position: relative; opacity: 1;
   }
   .doc-prop-v input[type="checkbox"]:checked { background: var(--md-accent); border-color: var(--md-accent); }
   .doc-prop-v input[type="checkbox"]:checked::after {
@@ -1456,10 +916,10 @@
   }
 
   /* 属性面板里 [[双链]] 值的链接样（正文里的 a.wk 在 lib/mdrender.css） */
-  .doc-props :global(a.wk) { color: var(--md-accent-deep); text-decoration: none; border-bottom: 1px solid rgba(181, 83, 47, .35); cursor: pointer; word-break: break-all; }
+  .doc-props :global(a.wk) { color: var(--md-accent-deep); text-decoration: none; border-bottom: 1px solid var(--md-wk-line); cursor: pointer; word-break: break-all; }
   .doc-props :global(a.wk:active) { background: var(--md-accent-tint); }
 
-  /* Markdown 预览排版（象牙白文档）——正文块/行内元素的规则在 lib/mdrender.css（随 obsmd 注入，
+  /* Markdown 预览排版——正文块/行内元素的规则在 lib/mdrender.css（随 obsmd 注入，
      与编辑态 callout 卡共用一份）；这里只留阅读态特有的：容器、文首对齐、围栏头。
      数值与 mdeditor/editor.css 的 Live Preview 保持一致，两个模式来回切时不该有观感落差
      （字号/行高/间距/块样式全对齐；字体统一走全局 --sans）*/
@@ -1493,6 +953,11 @@
   .doc-md :global(.doc-fence-copy) { margin-left: auto; border: 1px solid var(--md-line); background: var(--md-panel); color: var(--md-fg-2); font-size: 11.5px; padding: 2px 10px; border-radius: 999px;
     transition: background var(--mo-micro, 140ms), color var(--mo-micro, 140ms); }
   .doc-md :global(.doc-fence-copy:active) { background: var(--md-bg-3); }
+  /* 触屏：代码块「复制」视觉 20 高，命中区上下各扩 12px、左右 8px 到 44（扩出的部分落在代码块头的留白上） */
+  :global(.vw-touch) .doc-md :global(.doc-fence-copy) { position: relative; }
+  :global(.vw-touch) .doc-md :global(.doc-fence-copy)::after { content: ''; position: absolute; left: -8px; right: -8px; top: -14px; bottom: -14px; }
+  /* 阅读态可勾选的任务框（自动保存开着才可点，见 toggleTask） */
+  .doc-md :global(input.task-cb:not(:disabled)) { cursor: pointer; }
   /* ![[图]] 地址还在解析（出链索引在路上）：淡色占位块，同编辑态 .mde-img-pending */
   .doc-md :global(img.wk-pending) { display: inline-block; height: 96px; max-width: 100%; border-radius: 8px; background: var(--md-bg-2); vertical-align: bottom; }
   .doc-md :global(img.wk-pending:not([width])) { width: 160px; }   /* 写了尺寸（![[x|305]]）就按它的宽占位 */
@@ -1501,12 +966,12 @@
   .doc-tail[hidden] { display: none; }
   .doc-links { margin-top: 34px; border-top: 1px solid var(--md-line); padding-top: 12px; display: flex; flex-direction: column; gap: 6px; }
   .doc-lk-h { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--md-fg-3); font-weight: 550; margin: 8px 0 2px; }
-  .doc-lk-h svg { width: 14px; height: 14px; }
+  .doc-lk-h :global(.vw-ic) { color: var(--md-fg-3); }
   .doc-lk-n { font-size: 11.5px; background: var(--md-bg-2); color: var(--md-fg-3); padding: 1px 7px; border-radius: 999px; }
   .doc-bls { display: flex; flex-direction: column; gap: 8px; }
   .doc-bl { text-align: left; background: var(--md-panel); border: 1px solid var(--md-line); border-radius: 12px; padding: 9px 12px;
     transition: background var(--mo-micro, 140ms), border-color var(--mo-micro, 140ms); }
-  @media (hover: hover) { .doc-bl:hover { border-color: var(--md-line-2); background: #fff; } }
+  @media (hover: hover) { .doc-bl:hover { border-color: var(--md-line-2); background: var(--md-panel-hi); } }
   .doc-bl:active { background: var(--md-bg-2); }
   .doc-bl-name { font-size: 14px; font-weight: 600; color: var(--md-accent-deep); display: flex; align-items: center; gap: 6px; min-width: 0; }
   .doc-bl-n { flex: none; font-size: 11px; background: var(--md-accent-tint); color: var(--md-accent-deep); border-radius: 999px; padding: 0 6px; }
@@ -1514,12 +979,14 @@
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .doc-bl-x :global(b) { color: var(--md-fg); background: var(--md-mark); font-weight: 600; border-radius: 2px; }
   .doc-outs { display: flex; flex-wrap: wrap; gap: 7px; }
-  .doc-out { font-size: 13px; color: var(--md-accent-deep); background: var(--md-accent-tint); border: 1px solid rgba(181, 83, 47, .18); border-radius: 999px; padding: 4px 12px;
-    max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: background var(--mo-micro, 140ms); }
+  .doc-out { font-size: 13px; color: var(--md-accent-deep); background: var(--md-accent-tint); border: 1px solid color-mix(in srgb, var(--md-accent-deep) 22%, transparent); border-radius: 999px; padding: 4px 12px;
+    position: relative; display: inline-flex; max-width: 100%; transition: background var(--mo-micro, 140ms); }
+  .doc-out-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .doc-out:active { background: var(--md-accent-soft); }
+  /* 触屏：胶囊 34 高 + 上下各 5 的隐形命中区 = 44（绝对定位按内边距盒算、不含 1px 边框，所以偏移写 6）；行距 10，相邻两行的命中区不叠 */
+  :global(.vw-touch) .doc-outs { gap: 10px 8px; }
+  :global(.vw-touch) .doc-out { padding: 6px 14px; min-height: 34px; align-items: center; }
+  :global(.vw-touch) .doc-out::after { content: ''; position: absolute; left: -5px; right: -5px; top: -6px; bottom: -6px; }
   .doc-out.dead { color: var(--md-fg-3); background: var(--md-bg-2); border-color: var(--md-line); border-style: dashed; }
-  .doc-stats { margin-top: 26px; padding: 10px 0 4px; text-align: center; font-size: 12px; color: var(--md-fg-4); }
-
-  .doc-restored { position: absolute; left: 50%; bottom: calc(16px + var(--kb, 0px)); transform: translateX(-50%); background: rgba(20, 20, 19, .86); color: #faf9f5; font-size: 12.5px; padding: 6px 14px; border-radius: 999px; pointer-events: none; box-shadow: var(--md-shadow-sm); white-space: nowrap; }
-  .doc-toast { position: absolute; left: 50%; bottom: calc(54px + var(--kb, 0px)); transform: translateX(-50%); background: rgba(20, 20, 19, .86); color: #faf9f5; font-size: 13px; padding: 8px 18px; border-radius: 999px; pointer-events: none; box-shadow: var(--md-shadow-sm); }
+  .doc-stats { margin-top: 26px; padding: 10px 0 4px; text-align: center; font-size: 12px; color: var(--md-fg-3); }
 </style>

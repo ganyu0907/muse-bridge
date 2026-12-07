@@ -65,7 +65,7 @@ export function options(key) {
       return {
         value: v, label: t(s.optionLabels[i]), desc: s.optionDescs && s.optionDescs[i] ? t(s.optionDescs[i]) : '',
         disabled: off,
-        note: off && (v === 'bypassPermissions' || v === 'auto') ? t('在下方「安全」里开启') : '',
+        note: off && (v === 'bypassPermissions' || v === 'auto') ? t('先在「安全」里允许') : '',
       };
     });
   }

@@ -20,9 +20,32 @@ export const PLUGIN_FEATURES = Object.freeze([
   'config.hot', 'config.self', 'status', 'action', 'configOptions', 'store', 'panel', 'panel.config', 'process.args', 'sandbox.readDirs', 'claude.tool', 'claude.prompt', 'claude.mcp', 'agentOp', 'manual',
   'models.provide',
   // 四期：改到核心
-  'events', 'claude.hook', 'claude.permission', 'claude.input', 'claude.options', 'tools.agents', 'net', 'oauth', 'models.middleware', 'tool.card',
+  'events', 'claude.hook', 'claude.permission', 'claude.input', 'claude.options', 'tools.agents', 'tools.agy', 'tools.codex', 'net', 'oauth', 'models.middleware', 'tool.card',
   'replaces', 'service.priority', 'notify.channel', 'auth.provider',
   'ui.homeCard', 'ui.workbench', 'ui.command', 'ui.composerAction', 'ui.messageAction', 'ui.sessionAction', 'ui.theme',
+  // 插件应用：主页图标 + 全屏分页（ctx.ui.app / 清单 ui.apps）；没有 index.mjs 的纯页面插件
+  'ui.app', 'plugin.pageOnly',
+  // 页面宿主能力（_bridge/kv · grants · chat/* · files/* · host/*，页面 SDK 用；这里列出好让插件作者 ctx.has 探测宿主版本）
+  'page.kv', 'page.grants', 'page.chat', 'page.files', 'page.nav', 'page.host',
+  // 声明式应用（ctx.ui.app 的 view / actions，bridge 按积木画）与 ctx.ui.refresh
+  'ui.app.view', 'ui.refresh', 'ui.blocks',
+  // 更多插槽：文件「用 X 打开」、命令面板收录插件命令、应用固定到 Claude 侧栏、市场的应用分类
+  'ui.fileHandler', 'ui.command.palette', 'ui.app.pin', 'market.app',
+  // 工作区插槽：文件夹外观与菜单项（plugins/workspace.mjs）、Claude 记忆目录、Antigravity 的回合事件、agy 插件提示带会话目录
+  'ui.workspaceDecor', 'ui.workspaceAction', 'ui.refreshDecor', 'claude.memory', 'events.agy', 'prompt.agy.cwd',
+  // 六期：实时通道（ctx.socket / 页面 bridge.socket）、工作区卡片进各 agent 分页（ctx.ui.workbench 的 hosts）、页面下载（bridge.download）
+  'socket', 'page.socket', 'ui.workbench.hosts', 'page.download', 'tools.codex',
+  // 八期：插件以某个身份调只读的 agent 操作（ctx.ops.call）、审批策略能要求用户本人批（'ask'）、别的 agent 经 bridge 操作发来的轮带 via
+  'ops.call', 'claude.permission.ask', 'events.via',
+  // 审批策略也管 Antigravity（agents:['agy']）、确保 Claude 项目、消息改写给模型的旁注（hint，不进标题、界面不显示）
+  'claude.permission.agy', 'claude.ensureProject', 'claude.input.hint',
+  // 九期：插件登记 Claude 运行模式（净室：系统提示词整段由插件给，档位菜单里新对话可选）、ctx.chat.run 的净室版与一次性对话、列出 CLAUDE.md、消息改写能拿掉附件
+  'claude.mode', 'chat.clean', 'chat.fresh', 'claude.instructions', 'claude.input.drop', 'claude.mode.spawn',
+  // 本机模型插件（12-04）：撤销回调收到停用原因；插件的 OpenAI 服务自动接给 Codex；发往插件服务的请求带 x-bridge-agent；
+  // 模型带 local / loaded / aliases；服务带 takeover（接替 agent 的内置厂商）
+  'dispose.reason', 'models.codex', 'models.agentHeader', 'models.local', 'models.takeover',
+  // 本机模型插件第二轮（12-04）：takeover 认 studio 键——{ studio: 'local' } 接管 Media Studio 的本机图像模型
+  'models.takeover.studio',
 ]);
 
 const parse = (v) => {

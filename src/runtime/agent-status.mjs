@@ -18,15 +18,19 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { CONFIG_PATH, config, VERTEX_PROJECT, GEMINI_API_KEY } from '../config/index.mjs';
-import { AGENTS, AGENT_IDS, AGENT_BY_ID } from '../config/agents.mjs';
+import { AGENTS, AGENT_IDS, AGENT_BY_ID, RETIRED_AGENTS } from '../config/agents.mjs';
 import { busPublishAll } from './bus.mjs';
 import { agentModuleRunnable, getModule, moduleOfAgent, moduleOffered, moduleStatus } from '../modules/registry.mjs';
 import { vertexCredentials } from './vertex-credentials.mjs';
 
 // ── 开关 ────────────────────────────────────────────────────────────────────
+// 老开关里的 gemini（2026-11-04 Gemini 对话下线）：studio 没单独设过时按它来——关过 Gemini 的服务器，Media Studio 也先关着
 function normSwitches(raw) {
   const out = {};
-  if (raw && typeof raw === 'object') for (const id of AGENT_IDS) if (typeof raw[id] === 'boolean') out[id] = raw[id];
+  if (raw && typeof raw === 'object') {
+    for (const id of AGENT_IDS) if (typeof raw[id] === 'boolean') out[id] = raw[id];
+    for (const [old, now] of Object.entries(RETIRED_AGENTS)) if (typeof raw[old] === 'boolean' && !(now in out)) out[now] = raw[old];
+  }
   return out;
 }
 let switches = normSwitches(config.agents);
@@ -68,14 +72,29 @@ const AUTHED = {
     // 只认 claude login 的凭据：这个文件里也可能只有 MCP 服务的 OAuth 状态（mcpOAuth）
     return fileHasKey(path.join(cfgDir, '.credentials.json'), /"claudeAiOauth"/);
   },
-  gemini: () => {
+  // Media Studio：有能用的服务就算（扩展自报，含一键导入的 Vertex）；扩展老版本没这个导出时退回看主机的 Google 凭据 / Key。
+  studio: () => {
+    const fn = getModule('studio')?.studioAuthed;
+    if (typeof fn === 'function') return !!fn();
     if (GEMINI_API_KEY) return true;
     if (!VERTEX_PROJECT) return false;
     if (vertexCredentials()) return true;   // 设置页上传的凭据
     const sa = process.env.GOOGLE_APPLICATION_CREDENTIALS;
     return (!!sa && existsSync(sa)) || existsSync(gcloudAdc());
   },
-  codex: () => !!process.env.OPENAI_API_KEY || existsSync(path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'auth.json')),
+  // Codex：号池里任一号登录了就算（扩展自报）；扩展老版本没这个导出时退回只看本机 home
+  codex: () => {
+    const fn = getModule('codex')?.codexAuthed;
+    if (typeof fn === 'function') return !!fn();
+    return !!process.env.OPENAI_API_KEY || existsSync(path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'auth.json'));
+  },
+  agy: () => {
+    const fn = getModule('agy')?.agyAuthed;
+    if (typeof fn === 'function') return !!fn();
+    if (GEMINI_API_KEY || process.env.GEMINI_API_KEY) return true;
+    const dir = path.join(os.homedir(), '.gemini', 'antigravity-cli');
+    return existsSync(path.join(dir, 'acp_auth_state.json')) || existsSync(path.join(dir, 'oauth_creds.json')) || existsSync(path.join(dir, 'google_accounts.json'));
+  },
   dimensio: () => {
     const KEY_RE = /^\s*(ANTHROPIC|DEEPSEEK|ZHIPU|KIMI|MOONSHOT|QWEN|DASHSCOPE|GEMINI|OPENAI|MIMO)_API_KEY\s*=\s*\S+/m;
     if (Object.keys(process.env).some((k) => /^(ANTHROPIC|DEEPSEEK|ZHIPU|KIMI|MOONSHOT|QWEN|DASHSCOPE|GEMINI|OPENAI|MIMO)_API_KEY$/.test(k) && process.env[k])) return true;
@@ -116,6 +135,7 @@ export function enabledAgents() { return AGENT_IDS.filter(agentEnabled); }
 
 const NOT_RUNNABLE_NOTE = {
   codex: '没找到 Codex CLI',
+  agy: '没找到 Antigravity CLI',
   dimensio: '程序目录里缺 harness',
 };
 
@@ -135,6 +155,7 @@ export function agentStatusList() {
     id: a.id,
     label: a.label,
     multiUser: a.multiUser,
+    fullTrust: a.fullTrust === true,
     switch: switches[a.id] !== false,
     runnable: !!p.runnable[a.id],
     authed: !!p.authed[a.id],

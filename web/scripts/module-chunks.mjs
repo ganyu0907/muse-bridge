@@ -1,6 +1,6 @@
 // 构建插件：把产物按「核心 / 各功能扩展」归属，写进 <outDir>/bridge-modules.json。
 //
-// 功能扩展（Vertex / Codex / dimensio）的前端都从一个【懒加载入口】进来（MODULE_ENTRIES）。
+// 功能扩展（Media Studio / Codex / dimensio）的前端都从一个【懒加载入口】进来（MODULE_ENTRIES）。
 // 归属规则只看 chunk 图：
 //   核心 = 从 html 入口出发、沿静态 / 动态 import 能走到、但【不穿过任何扩展入口】的 chunk；
 //   扩展 X = 从 X 的入口出发能走到、且不在核心里的 chunk（几个扩展共用的 chunk 各算一份）。
@@ -10,27 +10,41 @@
 // 用处：① 验收——核心里不该再出现扩展的源码（扩展源码混进核心 = 有核心文件还在静态 import 它，
 //   清单的 leaks 一栏列出来）；② 模块化 P4 打包——基础版排除扩展文件，各扩展的离线包按清单收。
 
+import fs from 'node:fs';
 import path from 'node:path';
 
 // 扩展的前端入口（相对 web/）。
+// studio 的 MediaProviderManager：模型中心（核心）经 loadPage.studioProviders 打开媒体服务面板（方案 §3.8）。
 export const MODULE_ENTRIES = {
-  vertex: ['src/components/VertexPage.svelte', 'src/modules/vertex/api.js'],
-  codex: ['src/components/ChatGPTPage.svelte'],
-  dimensio: ['src/components/HarnessPage.svelte', '../harness/web/src/i18n/en/index.ts'],
+  studio: ['src/components/studio/StudioPage.svelte', 'src/components/studio/settings/StudioSettings.svelte', 'src/components/studio/settings/MediaProviderManager.svelte'],
+  // store：通知点进来（lib/agentUi.js）经它懒加载打开 Codex 线程（只在 Codex 开着时才走到）
+  codex: ['src/components/codex/CodexPage.svelte', 'src/desktop/settings/CodexSection.svelte', 'src/components/settings/ios/codex/CodexSettingsPages.svelte',
+    'src/lib/codex/store.svelte.js'],
+  // store：lib/agentUi.js 点通知回跳与 agy 的 ui_open 经它懒加载（只在 agy 分页开着时才走到）
+  // antigravity-logo：Claude 页插件工作区外观里的 agy 标志（components/claude/workspace/AgentTile）懒加载引擎，agy 开着才取
+  agy: ['src/components/agy/AgyPage.svelte', 'src/desktop/settings/AgySection.svelte', 'src/components/settings/ios/agy/AgySettingsPages.svelte', 'src/lib/agy/file-target.js',
+    'src/lib/agy/store.svelte.js', 'src/lib/agy/antigravity-logo.js', 'src/components/agy/card-skin.js'],
+  // card-skin / DimensioCardSkin：卡片拖出成独立窗口（dock/AgentCardWindow）时按那一家懒加载样式与令牌
+  dimensio: ['src/components/HarnessPage.svelte', '../harness/web/src/i18n/en/index.ts', 'src/components/dock/DimensioMemoryNote.svelte',
+    'src/components/dock/DimensioCardSkin.js'],
 };
 
 // public/ 下原样拷贝、属于某个扩展的目录。
-export const MODULE_PUBLIC_DIRS = { codex: ['chatgpt'] };
+export const MODULE_PUBLIC_DIRS = {};
 
 // 判「扩展源码漏进核心」用的路径特征（相对 web/，正斜杠）。只用于报告，不影响归属。
 const MODULE_SOURCES = {
-  vertex: [/^src\/components\/(VertexPage|VImagePanel|VVideoPanel|VVoicePanel|VMusicPanel|VMaterialPicker|VAttachMenu|VParamDropdown|GeminiSparkle|LocalImageSettings|LocalImageDeployment)\.svelte$/, /^src\/components\/neo\//, /^src\/gemini\//, /^src\/lib\/(vertex\.svelte|vertexMedia\.svelte|neoUi|neoSheet)\.js$/, /^src\/modules\/vertex\//],
-  codex: [/^src\/components\/ChatGPTPage\.svelte$/, /^src\/components\/dock\/CodexWorkspace\.svelte$/],
-  dimensio: [/^src\/components\/HarnessPage\.svelte$/, /^src\/components\/dock\/HxFilesEmbed\.svelte$/, /^\.\.\/harness\/web\/src\//],
+  studio: [/^src\/components\/studio\//, /^src\/modules\/studio\//],
+  codex: [/^src\/components\/codex\//, /^src\/components\/dock\/CodexWorkspace\.svelte$/, /^src\/lib\/codex\//,
+    /^src\/desktop\/settings\/Codex\w*\.svelte$/, /^src\/components\/settings\/ios\/codex\//],
+  agy: [/^src\/components\/agy\//, /^src\/lib\/agy\//, /^src\/desktop\/settings\/Agy(?:Ext|Pool)?Section\.svelte$/, /^src\/components\/settings\/ios\/agy\//],
+  dimensio: [/^src\/components\/HarnessPage\.svelte$/, /^src\/components\/dock\/HxWorkbench\.svelte$/, /^src\/components\/dock\/DimensioMemoryNote\.svelte$/,
+    /^src\/components\/dock\/DimensioCardSkin\.js$/, /^\.\.\/harness\/web\/src\//],
 };
 
 export function bridgeModuleChunks({ webRoot }) {
   const rel = (id) => path.relative(webRoot, String(id).split('?')[0]).split(path.sep).join('/');
+  let report = null;
   return {
     name: 'bridge-module-chunks',
     apply: 'build',
@@ -99,7 +113,7 @@ export function bridgeModuleChunks({ webRoot }) {
           }
         }
       }
-      const report = {
+      report = {
         generated: new Date().toISOString(),
         modules,
         leaks: Object.fromEntries(Object.entries(leaks).map(([k, v]) => [k, [...v].sort()])),
@@ -108,6 +122,20 @@ export function bridgeModuleChunks({ webRoot }) {
       const n = Object.values(report.leaks).reduce((a, v) => a + v.length, 0);
       const summary = Object.entries(modules).map(([id, m]) => id + ' ' + m.files.length).join(' / ');
       this.info?.('[bridge-module-chunks] 扩展文件：' + summary + (n ? '；⚠ 核心里混着 ' + n + ' 个扩展源码，见 bridge-modules.json leaks' : '；核心里无扩展源码'));
+    },
+    // 几个入口共用的纯 CSS 模块会先成一个只有空壳的 JS chunk，Vite 在别的 generateBundle 里才把这个壳删掉
+    // （CSS 已挂到引用方），算清单时它还在。写盘时按最终产物再筛一遍，免得 pack-modules 去拷不存在的文件。
+    writeBundle(opts, bundle) {
+      if (!report || !opts.dir) return;
+      let dropped = 0;
+      for (const m of Object.values(report.modules)) {
+        const keep = m.files.filter((f) => f in bundle);
+        dropped += m.files.length - keep.length;
+        m.files = keep;
+      }
+      if (!dropped) return;
+      fs.writeFileSync(path.join(opts.dir, 'bridge-modules.json'), JSON.stringify(report, null, 2));
+      this.info?.('[bridge-module-chunks] 去掉 ' + dropped + ' 个已被 Vite 删除的纯 CSS 空壳 chunk');
     },
   };
 }

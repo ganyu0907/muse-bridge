@@ -9,7 +9,7 @@
 // 裸 :root 会按源顺序覆盖宿主令牌——apk218 的暗色错乱事故）。
 
 import { motionVars } from "./motion.ts";
-import { t, tc } from "./i18n.ts";
+import { t } from "./i18n.ts";
 
 export type Mode = "light" | "dark";
 export type Appearance = Mode | "auto";
@@ -30,10 +30,9 @@ export const VENDORS: Record<string, Vendor> = {
   zhipu: { id: "zhipu", name: "GLM", company: t("智谱 · Z.ai"), color: "#2b62ff" },
   kimi: { id: "kimi", name: "Kimi", company: t("月之暗面"), color: "#1783FF" },
   mimo: { id: "mimo", name: "MiMo", company: t("小米 · Xiaomi"), color: "#ff6900" },
-  local: { id: "local", name: tc("dimensio", "本机"), company: t("llama.cpp · 离线"), color: "#2ea86a" },
 };
-// 本机排在最后：它是唯一不过网的一家，语义上跟前几家不同类。
-export const VENDOR_ORDER = ["anthropic", "openai", "gemini", "qwen", "zhipu", "kimi", "mimo", "local"];
+// 本机模型 12-04 起是 bridge 插件「本机模型」提供的服务卡（排在自定义服务里），不在这张表里
+export const VENDOR_ORDER = ["anthropic", "openai", "gemini", "qwen", "zhipu", "kimi", "mimo"];
 
 export function vendorOf(id: string | undefined | null): Vendor {
   return VENDORS[id ?? "anthropic"] ?? VENDORS.anthropic;
@@ -93,6 +92,13 @@ interface Tokens {
   shadow3: string; // 模态（sheet、对话框）
   sheen: string; // 浮起的面上沿一道极淡的高光（纸的厚度；深色档几乎看不见）
   selection: string;
+  // 浮层的玻璃（菜单、弹层、面板、对话框；电脑与触屏一致）：半透明的纸 + 背后磨砂（--glass-blur）。
+  // 底下的纸（侧栏、画布、输入框、工作区卡片）不上玻璃。
+  glass: string; // 菜单、弹层
+  glassStrong: string; // 底部面板（内容多、要读，透得少一些）
+  glassCard: string; // 玻璃上的分组卡片（iOS inset grouped 的白卡）
+  glassRim: string; // 玻璃边缘一圈受光的细线
+  glassShadow: string; // 玻璃浮层的投影（比纸的更散、更柔）
 }
 
 const LIGHT: Tokens = {
@@ -127,6 +133,11 @@ const LIGHT: Tokens = {
   shadow3: "0 2px 6px rgba(23,22,20,.06), 0 30px 70px -18px rgba(23,22,20,.34)",
   sheen: "rgba(255,255,255,.75)",
   selection: "#EBCFC2",
+  glass: "rgba(250,248,243,.74)",
+  glassStrong: "rgba(248,246,240,.88)",
+  glassCard: "rgba(255,255,255,.78)",
+  glassRim: "rgba(255,255,255,.7)",
+  glassShadow: "0 0 0 .5px rgba(23,22,20,.08), 0 2px 8px rgba(23,22,20,.05), 0 24px 60px -16px rgba(23,22,20,.3)",
 };
 
 const DARK: Tokens = {
@@ -160,6 +171,11 @@ const DARK: Tokens = {
   shadow3: "0 4px 10px rgba(0,0,0,.34), 0 32px 80px -20px rgba(0,0,0,.66)",
   sheen: "rgba(255,255,255,.045)",
   selection: "rgba(228,85,58,.3)",
+  glass: "rgba(36,34,30,.7)",
+  glassStrong: "rgba(30,28,25,.86)",
+  glassCard: "rgba(238,234,226,.07)",
+  glassRim: "rgba(255,255,255,.09)",
+  glassShadow: "0 0 0 .5px rgba(0,0,0,.5), 0 2px 10px rgba(0,0,0,.25), 0 28px 70px -16px rgba(0,0,0,.65)",
 };
 
 // 宿主（bridge 桌面壳）拿页面底色去刷窗口 backgroundColor / 窗控条：必须是真实的页面底色。
@@ -208,6 +224,8 @@ const SHARED: Record<string, string> = {
   "--t-fast": "140ms",
   "--t-med": "240ms",
   "--t-slow": "420ms",
+  // 玻璃背后的磨砂：模糊 + 提一点饱和（底下的纸色、墨色透上来不发灰）
+  "--glass-blur": "blur(28px) saturate(1.6)",
 };
 
 // ── 应用到 DOM ────────────────────────────────────────────────────────────────────────
@@ -260,12 +278,38 @@ export function tokenVars(mode: Mode): Record<string, string> {
     "--shadow-3": tk.shadow3,
     "--sheen": tk.sheen,
     "--selection": tk.selection,
+    "--glass": tk.glass,
+    "--glass-strong": tk.glassStrong,
+    "--glass-card": tk.glassCard,
+    "--glass-rim": tk.glassRim,
+    "--glass-shadow": tk.glassShadow,
     ...SHARED,
     ...motionVars(),
   };
 }
 
+// 换明暗的那一两帧里全页关掉 CSS 过渡（app.css 的 html[data-hx-theme-swap] 段）。
+// 很多控件给颜色 / 底色写了 140–280ms 的过渡，换一次令牌就有一百多个元素（连宿主 bridge 的 body、保活的分页）
+// 同时逐帧插值颜色——颜色过渡不上合成器，每帧主线程重算样式 + 重绘整片；换场期间新画面是实时快照，还要整页重画进去。
+// 实测切明暗后约 300ms 帧时间 16–50ms，就是它。明暗的过渡观感由换场（themeReveal / 视图过渡）负责，逐元素淡变是多余的。
+// 两帧后撤掉：新颜色已经在关着过渡时算定，撤掉不会再触发过渡。
+let swapRaf = 0;
+export function suppressTransitions() {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  root.dataset.hxThemeSwap = "1";
+  cancelAnimationFrame(swapRaf);
+  swapRaf = requestAnimationFrame(() => {
+    swapRaf = requestAnimationFrame(() => {
+      swapRaf = 0;
+      void getComputedStyle(root).color; // 先让关着过渡的那次样式计算落定，再撤
+      delete root.dataset.hxThemeSwap;
+    });
+  });
+}
+
 export function applyTheme(appearance: Appearance) {
+  suppressTransitions();
   const mode = resolveMode(appearance);
   const tk = mode === "dark" ? DARK : LIGHT;
   const standalone = document.documentElement.dataset.hxStandalone === "1";

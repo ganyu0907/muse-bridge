@@ -79,7 +79,6 @@ export default {
   '播放': 'Play',
   '添加图片': 'Add image',
   '工作空间': 'Workspace',
-  '从云端文件里选图片': 'Pick an image from your cloud files',
   '手机存储': 'Phone storage',
   '从手机相册 / 文件选': 'Pick from photos or files',
   '选择素材图片': 'Choose source image',
@@ -101,14 +100,6 @@ export default {
   '约 30 秒配乐': 'About 30 sec per track',
   '新版预览': 'New version · Preview',
   '最长 3 分钟': 'Up to 3 min',
-
-  // —— 音乐灵感 chips（点一下填进提示词栏）——
-  '温柔钢琴独奏': 'Gentle solo piano',
-  '史诗管弦配乐': 'Epic orchestral score',
-  'Lo-fi 学习节拍': 'Lo-fi study beats',
-  '赛博朋克合成波': 'Cyberpunk synthwave',
-  '国风竹笛山水': 'Serene Chinese bamboo flute',
-  '慵懒爵士三重奏': 'Laid-back jazz trio',
 
   // —— 分享链接 / 发送给 AI（files-business.js）——
   '1小时': '1 hour',
@@ -156,25 +147,35 @@ export default {
   '主持人': 'Host',
   '嘉宾': 'Guest',
 
-  // —— flux 流体壁纸参数（state.svelte.js；配色沿用 Wallpaper Engine 原名）——
+  // —— 流光壁纸参数（state.svelte.js；配色沿用 Wallpaper Engine flux 的原名）——
   '池畔': 'Poolside',
   '原版': 'Original',
   '等离子': 'Plasma',
   '自由': 'Freedom',
-  '演化速度': 'Simulation speed',
-  '缩放': 'Zoom',
-  '线段长度': 'Line length',
-  '线段宽度': 'Line width',
-  '线条间距': 'Line spacing',
-  '粘度': 'Viscosity',
-  '速度耗散': 'Velocity dissipation',
-  '扩散迭代': 'Diffusion iterations',
-  '压力迭代': 'Pressure iterations',
-  '流体尺寸': 'Fluid size',
+  '点阵间距': 'Dot spacing',
+  '光点大小': 'Dot size',
+  '拖尾': 'Trail',
+  '亮度': 'Brightness',
+  '光晕': 'Glow',
+  '海浪': 'Waves',
+  '浪速': 'Wave speed',
+  '浪长': 'Wavelength',
+  '碎浪': 'Chop',
+  '帧率上限': 'Frame rate cap',
 
   // —— 壁纸库（wallpaper.svelte.js）——
-  '层峦': 'Ridges',
+  '多洛米蒂': 'Dolomites',
   '流光': 'Flux',
+  '月桥': 'Moon Bridge',
+  '月尘': 'Moon Dust',
+  '弦渡': 'String Crossing',
+  '明暗通用': 'Light & dark',
+  '跟着时间变化': 'Follow the time of day',
+  '清晨 {dawn0} 到 {dawn1} 天慢慢亮，傍晚 {dusk0} 到 {dusk1} 慢慢暗下来；天色过半时，主页和各分页的明暗一起换。手动换一次明暗就会关掉它。':
+    'Day breaks slowly from {dawn0} to {dawn1} and night falls from {dusk0} to {dusk1}. When the sky is halfway, the home screen and every page change appearance together. Switching appearance by hand turns this off.',
+  '{name}，明暗两个主题都用它': '{name}, use for both themes',
+  '一张壁纸管明暗两个主题：切换明暗时不换壁纸，它自己从白天演到夜里。也可以只在一个主题里用它，另一个主题在下面另选。': 'One wallpaper for both themes: switching appearance keeps the wallpaper, and it plays through from day to night by itself. You can also use it for just one theme and pick another below for the other.',
+  '一张壁纸管明暗两个主题：切换明暗时不换壁纸，它自己从白天演到夜里。也可以只在一个系统里用它，另一个系统在下面另选。': 'One wallpaper for both sets: switching appearance keeps the wallpaper, and it plays through from day to night by itself. You can also use it for just one set and pick another below for the other.',
   '我的壁纸': 'My wallpaper',
 
   // —— 对话框 / 另存为（dialogs.js、save.js）——

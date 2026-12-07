@@ -64,6 +64,33 @@ export function list(kind, dir = MEDIA) {
   return out.sort((a, b) => b.mtime - a.mtime);
 }
 
+// 全部侧车记录（Media Studio 的作品流用；新的在前）。kinds：只要这几种（不传 = 全部）。坏掉的侧车跳过。
+export function listRecords(dir = MEDIA, kinds = null) {
+  let names = [];
+  try { names = readdirSync(dir).filter((n) => n.endsWith('.json')); } catch {}
+  const out = [];
+  for (const n of names) {
+    try {
+      const rec = JSON.parse(readFileSync(path.join(dir, n), 'utf8'));
+      if (!rec || !ID_RE.test(String(rec.id || ''))) continue;
+      rec.kind = rec.kind || 'video';
+      if (kinds && !kinds.includes(rec.kind)) continue;
+      if (!rec.created) { try { rec.created = statSync(path.join(dir, n)).mtimeMs; } catch { rec.created = 0; } }
+      out.push(rec);
+    } catch {}
+  }
+  return out.sort((a, b) => b.created - a.created || (a.id < b.id ? 1 : -1));
+}
+
+// 补写侧车字段（Studio 记 wsPath 这类事后才有的信息）；id 不存在回 null。
+export function updateMeta(id, patch, dir = MEDIA) {
+  const rec = get(id, dir);
+  if (!rec) return null;
+  const next = { ...rec, ...patch, id: rec.id, ext: rec.ext };
+  writeJson(metaFile(id, dir), next);
+  return next;
+}
+
 export function remove(id, dir = MEDIA) {
   if (!ID_RE.test(id)) return false;
   const rec = get(id, dir);
@@ -157,9 +184,14 @@ export function removeImageChat(key, dir = MEDIA) {
 // 背景：4K PNG 单张 ~20MB，历史网格 28 张 = 手机瞬间拉 ~500MB，WebView 直接全员碎图。
 // 两档：thumb=320px(webp q70, ~10-30KB, 网格用) / preview=1280px(webp q80, ~100-400KB, 对话流大图用)。
 // sharp 懒 import；任何失败返回 null → 调用方回退原图（行为退化为现状，不致命）。
-// gif 跳过（缩略会丢动画）；并发请求同一张图用 in-flight Map 去重；tmp+rename 原子落盘。
+// gif 跳过（缩略会丢动画，?v=thumb 回退原图）；并发请求同一张图用 in-flight Map 去重；tmp+rename 原子落盘。
+// svg（上游生成的不可信文本）也栅格化成 webp：从内存喂给 sharp（没有基准路径，librsvg 不去读旁边的文件），
+// 限输入像素与超时、文件过大不做；失败回 null → 调用方回退原图（原图直出带沙箱 CSP，见 routes/media-file.mjs）。
 const DERIVED = { thumb: { suffix: '.thumb.webp', size: 320, q: 70 }, preview: { suffix: '.prev.webp', size: 1280, q: 80 } };
-const DERIVABLE = new Set(['png', 'jpg', 'jpeg', 'webp']);
+const DERIVABLE = new Set(['png', 'jpg', 'jpeg', 'webp', 'svg']);
+const SVG_MAX_BYTES = 8 * 1024 * 1024;
+const SVG_MAX_PIXELS = 64 * 1024 * 1024;   // 栅格化的输入像素上限（sharp limitInputPixels）
+const SVG_TIMEOUT_S = 15;
 // 视频：ffmpeg 抽一帧 → sharp 出两档海报图。手机 WebView 的 <video preload=metadata>
 // 网格会撞解码器数量上限（多元素抢解码器 → 白块/碎图），网格必须用 <img> 海报。
 const VIDEO_DERIVABLE = new Set(['mp4', 'webm']);
@@ -200,10 +232,16 @@ export async function derivedFor(id, dir = MEDIA, variant) {
         await extractFrame(src, frameTmp);
         input = frameTmp;
       }
+      const isSvg = ext === 'svg';
+      if (isSvg) {
+        if (statSync(src).size > SVG_MAX_BYTES) throw new Error('svg too large');
+        input = readFileSync(src);
+      }
       const makeOne = async (s) => {
         const o = path.join(dir, id + s.suffix);
         if (existsSync(o)) return;
-        await sharp(input).rotate()
+        const img = isSvg ? sharp(input, { limitInputPixels: SVG_MAX_PIXELS }).timeout({ seconds: SVG_TIMEOUT_S }) : sharp(input).rotate();
+        await img
           .resize(s.size, s.size, { fit: 'inside', withoutEnlargement: true })
           .webp({ quality: s.q })
           .toFile(o + '.tmp');

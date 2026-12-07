@@ -30,6 +30,7 @@ import { atomicWriteFileSync } from "./atomic-write.ts";
 import { coreUrl } from "./core-link.ts";
 import { assertPublicEndpoint } from "./endpoint-guard.ts";
 import { MK, type Source, type Tier, type TierValue } from "./model-knowledge.ts";
+import { cleanCustomParams, type CustomParams } from "./custom-params.ts";
 import { customProvidersDir, sharedProvidersDir } from "./paths.ts";
 import { tenantMode } from "./tenant.ts";
 import { slotView, tierForLevel } from "./custom-tiers.ts";
@@ -54,7 +55,17 @@ export interface CustomModel {
   effortField: string;
   effortDefault: string;
   alwaysThinks: boolean; // 不发参数也会思考：OpenAI 协议回传 reasoning_content
+  // 提示缓存多久变冷（分钟；0 = 不缓存 / 不提示）。只有用户在 bridge 模型中心填过才有；没有 = 按 model-knowledge/cache-ttl.mjs 自动
+  cacheTtl?: number;
+  // 调用参数（温度、停止序列、额外请求体…，custom-params.ts）。只有 bridge 模型中心的高级调用配置设过才有
+  params?: CustomParams;
   source: Partial<Record<"contextWindow" | "maxOutput" | "vision" | "thinking", Source>>;
+  // 本机模型插件（bridge 插件「本机模型」，2026-12-04）给的三项：local = 跑在本机显卡上（不计费、同一时间只服务一个模型）；
+  // loaded = 此刻已加载（只有 local 才有意义；没给 = 不知道，按能用算）；aliases = 旧 id（dimensio 以前内置的本机厂商里的
+  // strata-orca 这类），旧会话接到插件服务时按它认型号（legacy-local.ts）
+  local?: true;
+  loaded?: boolean;
+  aliases?: string[];
 }
 
 export interface CustomProvider {
@@ -65,13 +76,21 @@ export interface CustomProvider {
   authStyle: AuthStyle;
   headers: { name: string; value: string }[];
   maxTokensField: "max_tokens" | "max_completion_tokens"; // 只对 OpenAI 协议有意义（OpenAI 自家推理模型要后者）
-  promptCaching: boolean; // 只对 Anthropic 协议有意义：发 cache_control（官方端点默认开，第三方默认关）
-  replayReasoning: boolean; // 只对 OpenAI 协议有意义：工具续轮把思考原文回传为 reasoning_content（标了「自带思考」的型号总会回传）
+  promptCaching: boolean; // 只对 Anthropic 协议有意义：发 cache_control（没声明时默认开）
+  // 请求实际发到的上游主机。只有 bridge 模型中心发布的卡带（它们的 baseUrl 是本机网关，看不出上游）；自己填地址的服务看 baseUrl
+  upstream?: string;
+  // 只对 OpenAI 协议有意义：工具续轮把思考原文回传为 reasoning_content（标了「自带思考」的型号总会回传）。
+  // 没有这个键 = 没声明（自动）；false = 明确关掉
+  replayReasoning?: boolean;
   models: CustomModel[];
   defaultModel: string;
   createdAt: number;
   updatedAt?: number;
   shared?: boolean; // 管理员实例：共享给成员（多用户服务端）。成员实例里只有管理员共享过来的那几条带它
+  hubRef?: string; // 已经并进宿主的模型中心（它那边的服务 id，2026-11-13）：不进「模型服务」面板与子 agent 候选，老会话照常解析
+  // 只有 bridge 插件提供的服务才有：它接替了 dimensio 以前内置的哪一家（目前只有 "local"：本机模型插件接替原来的本机厂商，
+  // 旧会话里存的 local/<型号> 接到这条服务上，见 legacy-local.ts）
+  takeover?: string;
 }
 
 const ID_RE = /^custom-[a-f0-9]{8}$/;
@@ -86,7 +105,7 @@ const MAX_CANDIDATES = 1000;
 export const PROTOCOLS: CustomProtocol[] = ["openai", "anthropic", "gemini"];
 export const AUTH_STYLES: AuthStyle[] = ["bearer", "x-api-key", "goog", "none"];
 const THINKING_KINDS: ThinkingKind[] = ["none", "budget", "adaptive", "effort"];
-const SOURCES = new Set(["api", "table", "probe", "guess", "default", "user"]);
+const SOURCES = new Set(["api", "table", "public", "probe", "guess", "inherit", "default", "user"]);
 const HEADER_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/;
 const FIELD_RE = /^[A-Za-z_][\w-]{0,40}(?:\.[A-Za-z_][\w-]{0,40}){0,4}$/;
 // 鉴权与逐跳头由适配器自己管，自定义头不许覆盖它们
@@ -239,6 +258,7 @@ function normalizeModel(raw: unknown, i: number, protocol: CustomProtocol, stric
     effortField = "";
     effortDefault = "";
   }
+  const params = cleanCustomParams((m as { params?: unknown }).params);
   // dimensio 只有七级思考档：放不进槽的档位以前静默丢掉（菜单里选不到、也永远发不出去）——用户提交的照实拒
   if (strict && thinking !== "none") {
     const lost = slotView({ thinking, efforts, effortDefault, alwaysThinks }).dropped;
@@ -252,14 +272,34 @@ function normalizeModel(raw: unknown, i: number, protocol: CustomProtocol, stric
     contextWindow: from("contextWindow", ctx, g.contextWindow),
     maxOutput: from("maxOutput", out, g.maxOutput),
     vision: from("vision", vision, g.vision),
-    video: typeof m!.video === "boolean" ? m!.video : g.video,
-    audio: typeof m!.audio === "boolean" ? m!.audio : g.audio,
+    // 本机模型插件的型号（local）没写视频 / 音频就是不收：共用型号表会把 qwen3.8-27b 认成百炼上能看视频的 Qwen3.8，
+    // 照它发 video_url 给 llama.cpp 是整个请求 400（插件只给 vision）
+    video: typeof m!.video === "boolean" ? m!.video : (m as { local?: unknown }).local === true ? false : g.video,
+    audio: typeof m!.audio === "boolean" ? m!.audio : (m as { local?: unknown }).local === true ? false : g.audio,
     thinking,
     efforts,
     effortField,
     effortDefault,
     alwaysThinks,
+    ...(MK.normalizeCacheTtl(m!.cacheTtl) !== undefined ? { cacheTtl: MK.normalizeCacheTtl(m!.cacheTtl) } : {}),
+    ...(params ? { params } : {}),
     source,
+    ...localFields(m),
+  };
+}
+
+// 本机模型插件给的 local / loaded / aliases（见 CustomModel）：坏值丢掉，别名只收合规的 id、最多 8 个、不含自己
+const ALIAS_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+function localFields(m: unknown): Pick<CustomModel, "local" | "loaded" | "aliases"> {
+  const r = m as { id?: unknown; local?: unknown; loaded?: unknown; aliases?: unknown } | null;
+  if (!r) return {};
+  const aliases = Array.isArray(r.aliases)
+    ? [...new Set(r.aliases.filter((a): a is string => typeof a === "string" && ALIAS_RE.test(a) && a !== r.id))].slice(0, 8)
+    : [];
+  return {
+    ...(r.local === true ? { local: true as const } : {}),
+    ...(r.local === true && typeof r.loaded === "boolean" ? { loaded: r.loaded } : {}),
+    ...(aliases.length ? { aliases } : {}),
   };
 }
 
@@ -286,17 +326,20 @@ function pickDefault(models: CustomModel[], want: unknown): string {
   return chat[0] ?? models[0]?.id ?? "";
 }
 
-function connFields(r: Record<string, unknown>, prev: Partial<CustomProvider> | null, strict: boolean, baseUrl = "") {
+function connFields(r: Record<string, unknown>, prev: Partial<CustomProvider> | null, strict: boolean) {
   const protocol = oneOf(r.protocol ?? prev?.protocol, PROTOCOLS, "openai");
   const caching = r.promptCaching ?? prev?.promptCaching;
+  const replay = r.replayReasoning ?? prev?.replayReasoning;
   return {
     protocol,
     authStyle: oneOf(r.authStyle ?? prev?.authStyle, AUTH_STYLES, defaultAuth(protocol)),
     headers: normalizeHeaders(r.headers ?? prev?.headers, strict),
     maxTokensField: oneOf(r.maxTokensField ?? prev?.maxTokensField, ["max_tokens", "max_completion_tokens"] as const, "max_tokens"),
-    // 提示缓存：没说就只给官方端点开（第三方多半不认 cache_control，有的直接 400）
-    promptCaching: typeof caching === "boolean" ? caching : hostOf(baseUrl || String(r.baseUrl ?? prev?.baseUrl ?? "")) === "api.anthropic.com",
-    replayReasoning: (r.replayReasoning ?? prev?.replayReasoning) === true,
+    // 提示缓存：声明了就照声明；没声明时按协议——Anthropic 协议默认开（兼容端点多数认或忽略 cache_control）。
+    // 网关地址看不出上游，所以不按主机名判
+    promptCaching: typeof caching === "boolean" ? caching : protocol === "anthropic",
+    // 回传思考是三态：没声明（不写这个键）= 自动，开 / 关 = 照声明
+    ...(typeof replay === "boolean" ? { replayReasoning: replay } : {}),
   };
 }
 
@@ -332,6 +375,7 @@ function clean(raw: unknown): CustomProvider | null {
     createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
     ...(typeof r.updatedAt === "number" ? { updatedAt: r.updatedAt } : {}),
     ...(r.shared === true ? { shared: true } : {}),
+    ...(typeof r.hubRef === "string" && /^h-[0-9a-f]{8}$/.test(r.hubRef) ? { hubRef: r.hubRef } : {}),
   };
 }
 
@@ -380,8 +424,111 @@ function sharedProviders(): CustomProvider[] {
 // 与 apiKey（明文；整个目录在密钥守卫里）。管理员实例读自己目录那份；成员实例读管理员那份里标了 shared 的（插件勾了「成员也能用」）。
 // 插件停用 / 改配置后 bridge 重写这个文件，这边按 mtime 下一次读就换。只能用、不能改（同管理员共享的处理：不下发地址、编辑器拒）。
 const PLUGIN_FILE = "plugin-providers.json";
-type PluginRec = { provider: CustomProvider; plugin: { id: string; name: string }; key: string };
-let pluginCache: { file: string; mtimeMs: number; size: number; list: PluginRec[] } | null = null;
+type PluginInfo = { id: string; name: string; sid?: string; logo?: string };
+type PluginRec = { provider: CustomProvider; plugin: PluginInfo; key: string };
+// 自带专门适配的厂商（anthropic、openai、kimi……）由宿主的模型中心接管（2026-11-11）：同一个文件里的 builtins { 厂商 id → 绑定 }。
+// 有 builtins 这一项 = 宿主接管了——管理员实例上只有列在里面的厂商能用（Key、地址取这里的，菜单只列这里给的型号），
+// 这一家在 dimensio 里的厂商 id 与适配都不变。没有这一项（老 bridge、独立运行）= 照老样子，各厂商用自己存的 Key。
+// 型号的思考写法（模型中心按型号 × 线路算好的档位表）：同一个服务托管的别家型号（百炼上的 Kimi、GLM……）靠它按自己家的写法发
+export type HostTiers = Pick<CustomModel, "thinking" | "efforts" | "effortField" | "effortDefault" | "alwaysThinks">;
+export interface HostBuiltinModel {
+  id: string;
+  label: string;
+  contextWindow?: number;
+  maxOutput?: number;
+  vision?: boolean;
+  cacheTtl?: number;
+  tiers?: HostTiers;
+  params?: CustomParams; // 模型中心的高级调用配置
+}
+export interface HostBuiltin {
+  key: string;
+  baseUrl?: string;
+  name: string;
+  defaultModel?: string;
+  plugin: PluginInfo;
+  models: HostBuiltinModel[];
+  shared?: boolean;
+  upstream?: string; // 直连的上游主机（认线路：百炼、OpenRouter……）
+  // 模型中心高级设置里改过的兼容项（没改 = 没有这一项，按型号表）
+  replayReasoning?: boolean;
+  maxTokensField?: "max_tokens" | "max_completion_tokens";
+}
+// 自带厂商走哪种协议（档位表按它规范化）
+const builtinProtocol = (id: string): CustomProtocol => (id === "anthropic" ? "anthropic" : id === "gemini" ? "gemini" : "openai");
+function cleanBuiltins(raw: unknown): Map<string, HostBuiltin> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = new Map<string, HostBuiltin>();
+  for (const [id, v] of Object.entries(raw as Record<string, any>)) {
+    // local 是以前内置的本机厂商（12-04 起是 bridge 插件、走普通的插件服务卡）：不会有它的绑定，写了也不认
+    if (!BUILTIN_ID_RE.test(id) || id === "local" || !v || typeof v !== "object") continue;
+    const key = typeof v.key === "string" ? v.key.trim() : "";
+    if (!key) continue;
+    const pl = v.plugin && typeof v.plugin === "object" ? v.plugin : {};
+    const models: HostBuiltin["models"] = [];
+    const seen = new Set<string>();
+    for (const m of Array.isArray(v.models) ? v.models : []) {
+      const mid = typeof m?.id === "string" ? m.id.trim() : "";
+      if (!mid || mid.length > 200 || seen.has(mid)) continue;
+      seen.add(mid);
+      const params = cleanCustomParams(m.params);
+      models.push({
+        id: mid,
+        label: str(m.label, 80) || mid,
+        ...(Number.isFinite(m.contextWindow) && m.contextWindow > 0 ? { contextWindow: Math.round(m.contextWindow) } : {}),
+        ...(Number.isFinite(m.maxOutput) && m.maxOutput > 0 ? { maxOutput: Math.round(m.maxOutput) } : {}),
+        ...(typeof m.vision === "boolean" ? { vision: m.vision } : {}),
+        ...(MK.normalizeCacheTtl(m.cacheTtl) !== undefined ? { cacheTtl: MK.normalizeCacheTtl(m.cacheTtl) } : {}),
+        ...hostTiers(m, models.length, builtinProtocol(id)),
+        ...(params ? { params } : {}),
+      });
+      if (models.length >= MAX_MODELS) break;
+    }
+    out.set(id, {
+      key,
+      ...(typeof v.baseUrl === "string" && /^https?:\/\//i.test(v.baseUrl) ? { baseUrl: v.baseUrl.replace(/\/+$/, "") } : {}),
+      name: str(v.name, 40) || id,
+      ...(typeof v.defaultModel === "string" && v.defaultModel ? { defaultModel: v.defaultModel } : {}),
+      plugin: {
+        id: String(pl.id ?? ""),
+        name: str(pl.name, 40) || String(pl.id ?? "插件"),
+        ...(typeof pl.sid === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(pl.sid) ? { sid: pl.sid } : {}),
+        ...(typeof pl.logo === "string" && /^[a-z0-9][a-z0-9-]{0,47}$/.test(pl.logo) ? { logo: pl.logo } : {}),
+      },
+      models,
+      ...(v.shared === true ? { shared: true } : {}),
+      ...(typeof v.upstream === "string" && /^[a-z0-9.-]{1,253}$/.test(v.upstream) ? { upstream: v.upstream } : {}),
+      ...(typeof v.replayReasoning === "boolean" ? { replayReasoning: v.replayReasoning } : {}),
+      ...(v.maxTokensField === "max_tokens" || v.maxTokensField === "max_completion_tokens" ? { maxTokensField: v.maxTokensField } : {}),
+    });
+  }
+  return out;
+}
+// 宿主给了档位表才有（老 bridge 不给：照这家厂商自己的适配）；规范化同自定义服务的型号
+function hostTiers(m: unknown, i: number, protocol: CustomProtocol): { tiers?: HostTiers } {
+  const r = m as { efforts?: unknown; thinking?: unknown } | null;
+  if (!r || (!Array.isArray(r.efforts) && typeof r.thinking !== "string")) return {};
+  let one: CustomModel | null = null;
+  try {
+    one = normalizeModel(m, i, protocol, false);
+  } catch {
+    return {};
+  }
+  return one ? { tiers: { thinking: one.thinking, efforts: one.efforts, effortField: one.effortField, effortDefault: one.effortDefault, alwaysThinks: one.alwaysThinks } } : {};
+}
+let pluginCache: { file: string; mtimeMs: number; size: number; list: PluginRec[]; builtins: Map<string, HostBuiltin> | null } | null = null;
+/** 宿主接管了自带厂商（只看管理员实例：成员实例照旧用自己 / 环境里的 Key，共享过来的绑定只是多一个 Key 来源）。 */
+export function hostManagesBuiltins(): boolean {
+  if (tenantMode()) return false;
+  pluginRecs();
+  return Boolean(pluginCache?.builtins);
+}
+/** 宿主给这家自带厂商的绑定（成员实例只拿得到标了共享的）；没有 = undefined。 */
+export function hostBuiltin(id: string): HostBuiltin | undefined {
+  pluginRecs();
+  const b = pluginCache?.builtins?.get(id);
+  return b && (!tenantMode() || b.shared) ? b : undefined;
+}
 function pluginRecs(): PluginRec[] {
   const dir = tenantMode() ? sharedProvidersDir() : customProvidersDir();
   if (!dir) return [];
@@ -395,22 +542,33 @@ function pluginRecs(): PluginRec[] {
   }
   if (!pluginCache || pluginCache.file !== file || pluginCache.mtimeMs !== st.mtimeMs || pluginCache.size !== st.size) {
     const list: PluginRec[] = [];
+    let builtins: Map<string, HostBuiltin> | null = null;
     try {
       const raw = JSON.parse(readFileSync(file, "utf8"));
+      builtins = cleanBuiltins(raw?.builtins);
       for (const r of Array.isArray(raw?.providers) ? raw.providers : []) {
         const provider = clean(r);
         if (!provider) continue;
+        if (typeof r?.upstream === "string" && /^[a-z0-9.-]{1,253}$/.test(r.upstream)) provider.upstream = r.upstream;
+        // 接替内置厂商：bridge 写成 "local"（插件登记时是 { dimensio: "local" }，两种都认）
+        const takeover = typeof r?.takeover === "string" ? r.takeover : r?.takeover && typeof r.takeover === "object" ? r.takeover.dimensio : undefined;
+        if (typeof takeover === "string" && /^[a-z]{1,20}$/.test(takeover)) provider.takeover = takeover;
         const pl = r?.plugin && typeof r.plugin === "object" ? r.plugin : {};
         list.push({
           provider,
-          plugin: { id: String(pl.id ?? ""), name: str(pl.name, 40) || String(pl.id ?? "插件") },
+          plugin: {
+            id: String(pl.id ?? ""),
+            name: str(pl.name, 40) || String(pl.id ?? "插件"),
+            ...(typeof pl.sid === "string" && /^[a-z0-9][a-z0-9-]{0,31}$/.test(pl.sid) ? { sid: pl.sid } : {}),
+            ...(typeof pl.logo === "string" && /^[a-z0-9][a-z0-9-]{0,47}$/.test(pl.logo) ? { logo: pl.logo } : {}),
+          },
           key: typeof r.apiKey === "string" ? r.apiKey : "",
         });
       }
     } catch {
       /* 坏文件当空表 */
     }
-    pluginCache = { file, mtimeMs: st.mtimeMs, size: st.size, list };
+    pluginCache = { file, mtimeMs: st.mtimeMs, size: st.size, list, builtins };
   }
   return tenantMode() ? pluginCache.list.filter((r) => r.provider.shared) : pluginCache.list;
 }
@@ -429,7 +587,7 @@ export function getCustomProvider(id: string): CustomProvider | undefined {
 }
 
 /** 这个服务是 bridge 插件提供的：回 { id, name }（只能用：不能看地址、改、删、换 Key），否则 undefined。 */
-export function customProviderPlugin(id: string): { id: string; name: string } | undefined {
+export function customProviderPlugin(id: string): PluginInfo | undefined {
   if (!isCustomProviderId(id) || ownProviders().some((p) => p.id === id)) return undefined;
   return pluginRecs().find((r) => r.provider.id === id)?.plugin;
 }
@@ -595,7 +753,7 @@ export interface Conn {
   headers: { name: string; value: string }[];
   maxTokensField: "max_tokens" | "max_completion_tokens";
   promptCaching: boolean;
-  replayReasoning: boolean;
+  replayReasoning?: boolean;
 }
 
 /** 编辑器发来的草稿（还没保存）→ 连接参数 + key（草稿没带 key 就用已存的）。 */
@@ -605,7 +763,7 @@ export function draftConn(input: unknown): { conn: Conn; key: string; models: Cu
   if (typeof r.id === "string" && isSharedProvider(r.id)) throw managedByAdmin(r.id);
   const prev = typeof r.id === "string" ? ownProvider(r.id) ?? null : null;
   const baseUrl = normalizeBaseUrl(r.baseUrl ?? prev?.baseUrl);
-  const fields = connFields(r, prev, false, baseUrl);
+  const fields = connFields(r, prev, false);
   const conn: Conn = { ...(prev ? { id: prev.id } : {}), name: str(r.name, 40) || prev?.name || hostOf(baseUrl), baseUrl, ...fields };
   const key = (typeof r.apiKey === "string" && r.apiKey.trim()) || (prev ? keys.get(prev.id) ?? "" : "");
   const models: CustomModel[] = [];
@@ -1013,7 +1171,7 @@ export async function addCustomProvider(input: CustomProviderInput): Promise<{ p
   if (list.length >= MAX_PROVIDERS) throw bad(`最多添加 ${MAX_PROVIDERS} 个自定义服务`);
   const baseUrl = normalizeBaseUrl(input.baseUrl);
   await assertPublicEndpoint(baseUrl); // 成员实例：不填型号清单、鉴权选「不需要」时一次请求都不发，这里先拦
-  const fields = connFields(input as Record<string, unknown>, null, true, baseUrl);
+  const fields = connFields(input as Record<string, unknown>, null, true);
   const apiKey = str(input.apiKey, 4000);
   if (!apiKey && fields.authStyle !== "none") throw bad("请填写 API key");
   const name = str(input.name, 40) || hostOf(baseUrl);
@@ -1050,7 +1208,7 @@ export async function updateCustomProvider(id: string, input: CustomProviderInpu
   if (!cur) throw bad("这个自定义服务不存在（可能已被删除）");
   const baseUrl = input.baseUrl === undefined ? cur.baseUrl : normalizeBaseUrl(input.baseUrl);
   await assertPublicEndpoint(baseUrl);
-  const fields = connFields(input as Record<string, unknown>, cur, true, baseUrl);
+  const fields = connFields(input as Record<string, unknown>, cur, true);
   const newKey = str(input.apiKey, 4000);
   const apiKey = newKey || keys.get(id) || "";
   if (!apiKey && fields.authStyle !== "none") throw bad("请填写 API key");

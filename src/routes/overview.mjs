@@ -9,13 +9,18 @@
 // sessionId 定位具体某轮，不带则回落最新一轮（旧客户端行为）。
 
 import { writeSseHeaders } from '../runtime/sse.mjs';
+import { liveUserAtts } from '../runtime/client-atts.mjs';
 import { getCurrentGen, getLiveGens, findGenBySession, genWrite, genSubscribe } from '../runtime/gen.mjs';
 import { interruptedRun, clearInterrupted, INTERRUPT_NOTE, RESUMING_NOTE } from '../runtime/inflight.mjs';
 import { busAttach } from '../runtime/bus.mjs';
 import { watchSessions } from '../runtime/session-watch.mjs';
 import { sessionQuestions } from '../runtime/questions.mjs';
 import { recentPushes } from '../runtime/push-notices.mjs';
+import { recentNotices } from '../runtime/notices.mjs';
 import { statusState, getContext, pruneStaleLimits } from '../runtime/status.mjs';
+import { sessionLimitsView } from '../runtime/claude-upstream.mjs';   // 用量弹层：会话实际在用的号（智能分派下各会话各绑各的号）
+import { activeAccountId } from '../runtime/claude-account.mjs';
+import { refreshAccounts } from '../runtime/account-usage.mjs';
 import { getContextUsage, getEffort, getCommands } from '../runtime/ctx-usage.mjs';
 import { listSuggestions } from '../runtime/suggestions.mjs';
 import { getLibrary } from '../runtime/session-library.mjs';
@@ -29,6 +34,7 @@ import { peerHoldSessions, peerHoldsSnapshot, peerHoldsOf } from '../runtime/ses
 import { customModelsView, customOwner } from '../runtime/claude-providers.mjs';   // 自定义 API 的模型清单（hello 带上，刷新后芯片不用等打开菜单）
 import { publicRestart } from './app-update.mjs';   // hello 带「是不是正等着重启 / 装更新」（S1-5，不含凭据），省掉每次连上补拉 server-info
 import { APP_VERSION_NAME } from '../config/versions.mjs';
+import { moduleLive, moduleNoticeAgents } from '../modules/registry.mjs';   // 扩展分页（agy）在跑的轮 / 在等人的卡
 
 // 扣着跨会话消息等你确认的会话 → 通知条目（kind 'peer'；只给发送方名字，不带正文——CLI 扣着时也没给正文）。
 // 那个 CLI 多半停放着、不在 live 里，所以不按「在跑的轮」过滤。
@@ -104,6 +110,12 @@ export function registerOverviewRoutes(router, { authOk, identify }) {
       runs: live.map(runSnapshot),
       pushes: recentPushes(ctx.key),
       asks,
+      // 会话消息通知（runtime/notices.mjs）：新版手机后台服务只读这一路——按会话单独弹、带会话名，带 ageMs。
+      // 上面 pushes / asks / 顶层 active 留给旧 apk。
+      notices: recentNotices(ctx.key),
+      // 扩展分页（Antigravity）眼下在跑的轮与在等人的卡：[{ agent, label, runs, asks }]。上面的 active / runs / asks 只说 Claude
+      //（老客户端把它们当 Claude 会话用），别的分页单独一路——手机后台服务据此不提前收工、桌面壳据此亮指示灯。
+      ext: moduleLive(ctx),
     }));
   });
 
@@ -140,7 +152,12 @@ export function registerOverviewRoutes(router, { authOk, identify }) {
     // elapsedMs lets the phone re-anchor its "思考 Ns" timer to when the turn really
     // started server-side, so leaving + reopening the chat doesn't reset it to 0.
     // Sent as a duration (not an absolute ts) so phone/PC clock skew can't distort it.
-    genWrite(res, { type: 'attach', userText: gen.userText, sessionId: gen.sessionId, done: gen.done, elapsedMs: Math.max(0, Date.now() - (gen.startedAt || Date.now())) });
+    // userAtts：这一轮用户附的图/文件（与历史气泡同形）。否则前端重放时补回的用户气泡只剩文字——
+    // 手机切到别的 app 再回来、重挂直播那一下，刚发的图就从气泡里消失（直到这一轮结束对账才回来）。
+    const userAtts = liveUserAtts(gen.userAtts, ctx);
+    // turn = 这一轮（gen）的标识（开跑时刻，只当不透明 id 用）：前端据此认出「挂上来的已经是另一轮」——
+    // 上一轮的气泡还没定局时（服务重启后自动继续、排队消息紧跟着开跑），不能把新一轮重放进旧气泡里。
+    genWrite(res, { type: 'attach', turn: gen.startedAt || 0, userText: gen.userText, ...(userAtts.length ? { userAtts } : {}), sessionId: gen.sessionId, done: gen.done, elapsedMs: Math.max(0, Date.now() - (gen.startedAt || Date.now())) });
     for (const ev of gen.events) genWrite(res, ev);
     if (gen.done) { res.end(); return; }
     genSubscribe(gen, res); // live updates from here on (chat's heartbeat covers it)
@@ -180,6 +197,10 @@ export function registerOverviewRoutes(router, { authOk, identify }) {
       // 服务器是不是正等着空闲重启 / 装更新（与 /api/app/server-info 的 restart 同一口径；没有挂起时为 null）
       restart: publicRestart(),
       serverVersion: APP_VERSION_NAME,
+      noticesV: 1,   // 这台服务端会推 {type:'notice'}（会话消息通知）：前端据此不再自己凑「完成 / 提问」通知
+      // 哪些分页的会话消息通知由服务端发（notice 带 agent）；不在这里的分页前端照旧自己弹本机通知
+      noticeAgents: ['claude', ...moduleNoticeAgents()],
+      ext: moduleLive(ctx),
     });
     let closed = false;
     let offBus = () => {}, offWatch = () => {};
@@ -219,17 +240,24 @@ export function registerOverviewRoutes(router, { authOk, identify }) {
     const ctx = requireCtx(identify, req, res); if (!ctx) return;
     // 刷新真实双桶用量（usage-probe 内部 5min TTL + 去重；这里最多等 4s——超时先回
     // 缓存，探针结果落地后下一次 30s 轮询自然带上）。化石条目顺手清掉。
-    try { await Promise.race([maybeRefreshLimits(), new Promise((r) => setTimeout(r, 4000))]); } catch {}
-    pruneStaleLimits();
     // ?session= → 回「这个会话自己」的 context 填充（多对话并发下 per-key 是最后收尾的那轮）。
     const sid = url && url.searchParams ? (url.searchParams.get('session') || '') : '';
+    // 这个会话的额度花在哪个号上：代理逐请求选号（智能分派 / 无缝换号）时按会话认号，否则就是激活号（每轮起跑现注它的 token）。
+    // 会话的号不是激活号：顺手刷的是它（overlay 用量来源有就探，5 分钟缓存），激活号照旧刷（设置页账户卡看它）。
+    const sAcct = sid ? sessionLimitsView(sid).account : '';
+    const more = sAcct && sAcct !== activeAccountId() ? refreshAccounts([sAcct], 5 * 60_000) : null;
+    try { await Promise.race([Promise.all([maybeRefreshLimits(), more]), new Promise((r) => setTimeout(r, 4000))]); } catch {}
+    pruneStaleLimits();
     res.writeHead(200, { 'Content-Type': 'application/json' });
     // contextUsage / effort：这个会话最近一轮的上下文分布（getContextUsage 精确档）与实际生效
     // 档位（Stop hook）——刷新页面 / 换设备打开旧会话时环形面板与 effort 芯片据此恢复。
     res.end(JSON.stringify({
       limits: statusState.limits || {}, context: getContext(ctx.key, sid), updatedAt: statusState.updatedAt || 0, net: outboundProxyStatus(),
       contextUsage: getContextUsage(ctx.key, sid), effort: getEffort(ctx.key, sid),
-      plan: statusState.plan || null,   // 套餐名（SDK usage 的 subscription_type，OAuth token 路径下常为空）
+      plan: statusState.plan || null,   // 套餐显示名（Pro / Max / Ultra，见 status.mjs resolvePlan）
+      noFiveHour: statusState.noFiveHour,   // 激活号没有 5 小时限额（部分 Ultra）：前端显示「无限制」而不是空条
+      // 上面 limits / plan / noFiveHour 是激活号的（设置页账户卡用）；用量弹层看这一份——这个会话实际在用的号
+      session: sid ? sessionLimitsView(sid, { withLabel: ctx.kind === 'admin' }) : null,
     }));
   });
 

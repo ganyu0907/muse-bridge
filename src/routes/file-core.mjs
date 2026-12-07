@@ -21,7 +21,8 @@ export const okJson = (res, obj, code = 200) => {
   res.end(JSON.stringify(obj));
 };
 
-const MAX_ENTRIES = 1500;
+const MAX_ENTRIES = 1500;   // 列目录一批的默认项数
+const MAX_LIMIT = 30000;    // 一次最多要这么多（刷新时把已经往下加载过的几批一起要回来）
 const MAX_UPLOAD = 2_000_000_000;
 
 export function scopeCtx(ctx, rawWs, res) {
@@ -226,6 +227,8 @@ export function moveWorkspaceFile(root, srcRel, destRel) {
 // 虚拟盘第一次列目录要现拉元数据），同步 readdir/stat 会把单线程的服务整个钉住——所有对话的
 // SSE 一起停摆。stat 走 libuv 线程池并行；stat 不动的项（pagefile.sys 之类被系统锁着的）照旧略过。
 const DENIED = new Set(['EPERM', 'EACCES']);
+// 自然排序（「图2」在「图10」前、不分大小写），与前端 files-business.js 的 makeFileComparator 同一规则
+const LIST_COLLATOR = new Intl.Collator('zh', { numeric: true, sensitivity: 'base' });
 export async function handleList(req, res, url, identify) {
   let ctx = requireReadCtx(identify, req, res);
   if (!ctx) return;
@@ -254,18 +257,23 @@ export async function handleList(req, res, url, identify) {
     const needle = String(url.searchParams.get('q') || '').trim().toLowerCase();
     const visible = entries.filter((entry) => !hiddenInList(ctx, entry.name, here)
       && (!needle || entry.name.toLowerCase().includes(needle)));
-    const truncated = visible.length > MAX_ENTRIES;
-    // 要截断时先保文件夹（稳定排序，组内仍是磁盘顺序）：一万个文件里夹着的几十个子文件夹不能被截掉，那样连往下走的路都没了
-    if (truncated) visible.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()));
-    const picked = truncated ? visible.slice(0, MAX_ENTRIES) : visible;
+    // 分页：offset＝从第几项起，limit＝这一批要几项（默认 1500；前端滚到底接着要下一批，刷新时按已加载的量一次要回来）
+    const offset = Math.max(0, Number.parseInt(url.searchParams.get('offset'), 10) || 0);
+    const limit = Math.min(MAX_LIMIT, Math.max(1, Number.parseInt(url.searchParams.get('limit'), 10) || MAX_ENTRIES));
+    const paged = offset > 0 || visible.length > limit;
+    // 要分页时先按「文件夹在前、名字自然序」排好全量再切：每一批切的是同一条序列，第 1501 章接在第 1500 章后面；
+    // 文件夹在前也保证一万个文件里夹着的几十个子文件夹不会被截掉，那样连往下走的路都没了
+    if (paged) visible.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || LIST_COLLATOR.compare(a.name, b.name));
+    const picked = paged ? visible.slice(offset, offset + limit) : visible;
+    const truncated = offset + picked.length < visible.length;   // 后面还有没给的
     const stats = await Promise.all(picked.map((entry) => statAsync(path.join(dir, entry.name)).catch(() => null)));
     const items = [];
     picked.forEach((entry, index) => {
       const child = stats[index];
       if (child) items.push({ name: entry.name, isDir: child.isDirectory(), size: child.size, mtime: child.mtimeMs });
     });
-    items.sort((a, b) => Number(b.isDir) - Number(a.isDir) || a.name.localeCompare(b.name, 'zh'));
-    okJson(res, { path: here, items, truncated, total: visible.length });
+    items.sort((a, b) => Number(b.isDir) - Number(a.isDir) || LIST_COLLATOR.compare(a.name, b.name));
+    okJson(res, { path: here, items, truncated, total: visible.length, offset });
   } catch {
     if (!res.headersSent) bad(res, 500, 'read error');
   }
@@ -664,7 +672,8 @@ export async function handleToUpload(req, res, identify) {
   const name = sanitizeName(path.basename(src));
   if (stat.isDirectory()) return okJson(res, { path: src, name, isDir: true });
   if (body.copy === false) return okJson(res, { path: src, name });
-  if (stat.size > 60_000_000) return bad(res, 413, '文件太大（附件上限 60MB）');
+  // 与直接上传同一上限（routes/upload.mjs MAX_UPLOAD；原先这里是 60MB，比直接上传还严）。拷贝是异步流式的，大文件不占内存。
+  if (stat.size > 2_000_000_000) return bad(res, 413, '文件太大（附件上限 2GB）');
   try { mkdirSync(ctx.uploads, { recursive: true }); } catch {}
   const dest = path.join(ctx.uploads, `${Date.now()}-${name}`);
   try { await cpAsync(src, dest); } catch { return bad(res, 500, 'copy error'); }

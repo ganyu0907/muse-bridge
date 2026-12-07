@@ -24,7 +24,7 @@ import {
 import { deviceAudit, readDeviceAudit } from '../runtime/device-audit.mjs';
 import { deviceDispatch, devicesEnabled, publicDevice, ownDevices, resolveDevice, onServerMachine } from '../runtime/devices.mjs';
 import {
-  ensureDeviceTerm, deviceTerm, snapshotDeviceTerm, subscribeDeviceTerm, writeDeviceTerm, resizeDeviceTerm, killDeviceTerm,
+  ensureDeviceTerm, deviceTerm, attachDeviceTerm, writeDeviceTerm, resizeDeviceTerm, killDeviceTerm,
 } from '../runtime/device-term.mjs';
 import { listForwards, createForward, removeForward, dropForwardsOfDevice } from '../runtime/device-forward.mjs';
 import { clientReleaseFor, clientReleaseForAsync, streamClientFile, clientModuleFile } from '../runtime/client-release.mjs';
@@ -233,7 +233,7 @@ export function registerDeviceRoutes(router, { identify, adminCredential = null,
   //   · 按人设备令牌（runtime/agent-device-token.mjs，注册用户的 dimensio 实例）→ 那个用户自己，只能操作他名下的设备，
   //     op 限于 Claude 设备工具用得到的那几样（桌面 / 浏览器 / 命令 / 文件）。
   // 目标解析同 Claude 的设备工具：device 参数 > 会话连接的设备（带了 session 时按 <by>:<会话 id> 查）> 恰好一台在线。
-  const SCOPED_OPS = /^(desktop|browser|shell|fs\.(read|write|list|glob|stat|mkdir|move|delete))$/;
+  const SCOPED_OPS = /^(desktop|browsers?|shell|fs\.(read|write|list|glob|stat|mkdir|move|delete))$/;
   const internalCtx = (req, res) => {
     if (isLocalDirect(req)) {
       if (hostSecretOk(req)) return { ctx: contextFor({ kind: 'admin', user: null }), scoped: false };
@@ -246,6 +246,8 @@ export function registerDeviceRoutes(router, { identify, adminCredential = null,
   };
   const byOf = (v) => (/^[a-z]{2,16}$/.test(String(v || '')) ? String(v) : 'agent');
   const linkOfReq = (ctx, by, session) => (session ? agentDeviceLink(ctx, by, String(session)) || '' : '');
+  // 设备芯片接口的 agent 参数：只认已知的非 Claude 对话分页（不给 = Claude）
+  const linkAgent = (v) => (['agy'].includes(String(v || '')) ? String(v) : '');
   const opDevice = (d) => ({ id: d.id, name: d.name, tier: d.client?.tier || '', caps: d.client?.caps || [] });
   router.on('GET', '/api/internal/devices', (req, res, url) => {
     const who = internalCtx(req, res);
@@ -440,7 +442,7 @@ export function registerDeviceRoutes(router, { identify, adminCredential = null,
       const cred = adminCredential(req);
       if (cred && cred.via === 'session') {
         const si = sessionInfo(cred.token);
-        if (si) { login = { kind: 'admin', sid: si.sid }; loginAt = si.created || 0; }
+        if (si) { login = { kind: 'admin', sid: si.sid }; loginAt = si.since || si.created || 0; }
       } else if (cred && cred.via === 'master' && adminGen) login = { kind: 'master', gen: adminGen };
     }
     const out = registerDevice({
@@ -515,6 +517,12 @@ export function registerDeviceRoutes(router, { identify, adminCredential = null,
     if (!/^[0-9a-f-]{8,64}$/i.test(sid)) return json(res, 400, { error: '缺 sessionId' });
     const link = String(body.link || '');
     if (link && link !== 'none' && !owned(ctx, link)) return json(res, 404, { error: '无此设备' });
+    // agent：别的分页（Antigravity）的会话——它们的会话不在 Claude 那张偏好表里，另记一份（agent-device-links.mjs）
+    const agent = linkAgent(body.agent);
+    if (agent) {
+      setAgentDeviceLink(ctx, agent, sid, link);
+      return json(res, 200, { ok: true, sessionId: sid, agent, link: agentDeviceLink(ctx, agent, sid) || '' });
+    }
     setDeviceLink(ctx, sid, link || null);
     json(res, 200, { ok: true, sessionId: sid, link: deviceLinkFor(ctx, sid) || '' });
   });
@@ -522,6 +530,8 @@ export function registerDeviceRoutes(router, { identify, adminCredential = null,
     const ctx = accountCtx(req, res);
     if (!ctx) return;
     const sid = String(url.searchParams.get('sessionId') || '');
+    const agent = linkAgent(url.searchParams.get('agent'));
+    if (agent) return json(res, 200, { sessionId: sid, agent, link: (sid && agentDeviceLink(ctx, agent, sid)) || '' });
     json(res, 200, { sessionId: sid, link: (sid && deviceLinkFor(ctx, sid)) || '' });
   });
 
@@ -548,13 +558,11 @@ export function registerDeviceRoutes(router, { identify, adminCredential = null,
     if (!online && !deviceTerm(d.id)) return json(res, 409, { error: `「${d.name}」当前离线（桌面客户端没开，或档位是「关闭」）` });
     const caps = (deviceRuntime(d.id).info || {}).caps || [];
     if (online && !caps.includes('pty')) return json(res, 409, { error: `「${d.name}」上的客户端还不支持终端——更新客户端后再试` });
-    const t = ensureDeviceTerm(ctx, d.id, { cols: url.searchParams.get('cols'), rows: url.searchParams.get('rows') });
+    const t = ensureDeviceTerm(ctx, d.id, { cols: url.searchParams.get('cols'), rows: url.searchParams.get('rows'), os: (deviceRuntime(d.id).info || {}).os || '' });
     writeSseHeaders(res);
-    sseWrite(res, { type: 'hello', cols: t.cols, rows: t.rows, exited: false, state: t.state, device: { id: d.id, name: d.name } });
-    const snap = snapshotDeviceTerm(t);
-    if (snap) sseWrite(res, { type: 'snapshot', d: snap });
-    if (t.state === 'offline') sseWrite(res, { type: 'offline' });
-    subscribeDeviceTerm(t, res);
+    sseWrite(res, { type: 'hello', cols: t.cols, rows: t.rows, exited: false, state: t.state, device: { id: d.id, name: d.name }, ...(t.pty ? { pty: t.pty } : {}) });
+    // 快照（服务端屏幕镜像）+ 实时输出，衔接处不丢不重；掉线 / 已结束的状态随后补一条
+    attachDeviceTerm(t, res);
     const hb = startHeartbeat(res);
     req.on('close', () => clearInterval(hb));
   });

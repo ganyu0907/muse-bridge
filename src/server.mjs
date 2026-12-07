@@ -38,6 +38,9 @@ import { initStatus } from './runtime/status.mjs';
 import { initCtxUsage } from './runtime/ctx-usage.mjs';
 import { initOutboundProxy } from './runtime/net-proxy.mjs';
 import { initClaudeUpstream } from './runtime/claude-upstream.mjs';
+import { initModelHub, reconcileStudio } from './runtime/model-hub/registry.mjs';
+import { initPublicCatalog } from './runtime/model-public-catalog.mjs';
+import { migrateLegacyConfigs } from './runtime/model-hub/legacy-migrate.mjs';
 import { initClaudeCli } from './runtime/claude-cli.mjs';
 import { registerClaudeCliRoutes } from './routes/claude-cli.mjs';
 import { lanIPs, registerAdminRoutes } from './routes/admin.mjs';
@@ -52,8 +55,11 @@ import { registerSessionRoutes } from './routes/sessions.mjs';
 import { registerClaudeArchiveRoutes } from './routes/claude-archive.mjs';
 import { registerOverviewRoutes } from './routes/overview.mjs';
 import { registerMediaFileRoutes } from './routes/media-file.mjs';
+import { registerGeminiRetiredRoutes } from './routes/gemini-retired.mjs';
+import { registerToolImageRoutes } from './routes/tool-image.mjs';
 import { registerStaticRoutes } from './routes/static.mjs';
-import { registerOverlayWeb, registerOverlayRoutes } from './runtime/overlay-web.mjs';
+import { registerHtmlShell } from './runtime/html-shell.mjs';
+import { registerOverlayRoutes } from './runtime/overlay-hooks.mjs';
 import { registerFileRoutes } from './routes/files.mjs';
 import { resolveShareToken } from './routes/share-space.mjs';
 import { resolveSnapToken } from './routes/chat-snapshot.mjs';
@@ -70,18 +76,24 @@ import { registerClaudeMemoryRoutes } from './routes/claude-memory.mjs';
 import { registerClaudeTaskRoutes } from './routes/claude-tasks.mjs';
 import { registerMcpOAuthRoutes } from './routes/mcp-oauth.mjs';
 import { registerSessionCollabRoutes } from './routes/session-collab.mjs';
+import { registerProjectModeRoutes } from './routes/project-mode.mjs';
 import { registerClaudeProviderRoutes } from './routes/claude-providers.mjs';
+import { registerModelHubRoutes } from './routes/model-hub.mjs';
+import { registerVertexCredentialRoutes } from './routes/vertex-credentials.mjs';
+import { registerDispatchRoutes } from './routes/dispatch.mjs';
 import { registerUiStateRoutes } from './routes/ui-state.mjs';
 import { registerDesktopHostRoutes } from './routes/desktop-host.mjs';
 import { registerHtmlSiteRoutes } from './runtime/html-site.mjs';
 import { installLoopMonitor, trackRequest } from './runtime/loop-monitor.mjs';
-import { loadModules, getModule } from './modules/registry.mjs';
-import { requestRestart } from './runtime/service-control.mjs';
+import { loadModules, getModule, moduleBusyRuns } from './modules/registry.mjs';
+import { requestRestart, setExtraLiveProbe } from './runtime/service-control.mjs';
+import { startLiveRunsFile } from './runtime/live-runs-file.mjs';
 import { kernel, bootPlugins } from './plugins/host.mjs';
 import { registerAll } from './plugins/discover.mjs';
 import { pluginOn } from './plugins/state.mjs';
 import { pathFilter, DOCK_PLUGIN_PATH } from './plugins/catalog.mjs';
 import { registerPluginRoutes } from './routes/plugins.mjs';
+import { validTicketRequest } from './plugins/tickets.mjs';
 import { warmClientFeed } from './runtime/client-release.mjs';
 import { PROGRAM_ROOT } from './runtime/paths.mjs';
 
@@ -154,6 +166,10 @@ const inflightOrphans = initInflight(ROOT);
 await initOutboundProxy();
 // 号池「会话中无缝换号」的本机上游代理（开关开着才起）。见 runtime/claude-upstream.mjs。
 initClaudeUpstream();
+// 公开模型目录（型号表没有的新模型按 OpenRouter + models.dev 补能力；碰到没见过的才去拉）。见 runtime/model-public-catalog.mjs。
+initPublicCatalog();
+// 模型中心：本机模型网关 + Claude 与 dimensio 共用的模型服务（含 Vertex）。见 runtime/model-hub/registry.mjs。
+initModelHub().catch((e) => console.error('[model-hub] init failed:', e?.message || e));
 // Claude Code 运行组件：源码直跑用 SDK 自带的（行为同以前）；安装包不再内嵌，没有就在后台从官方源下到数据根
 // （出站代理已就绪，不等它下完）。见 runtime/claude-cli.mjs。
 initClaudeCli();
@@ -161,6 +177,14 @@ initClaudeCli();
 // 功能扩展（Vertex / Codex / dimensio）在挂路由、判 agent 开关之前加载完：
 // agent 能不能跑先看所属扩展在不在。没装 / 加载失败的扩展只是不可用，不影响核心。见 modules/registry.mjs。
 await loadModules();
+// 「空闲时重启」/ 装更新还要等 gen 表外的轮（dimensio 的 harness 子进程里在跑的）——以前只数 Claude / Codex / agy，把 dimensio 腰斩
+setExtraLiveProbe(moduleBusyRuns);
+// 宿主机的空闲重启脚本（scripts/idle-restart.ps1）看的全服忙闲信号：<数据根>/live-runs.json（按 agent 分开计数）
+startLiveRunsFile(ROOT);
+// 模型中心 ⇄ Media Studio 对账：要等扩展加载完才拿得到 Studio 的桥（补删 / 补推 Studio 不在时欠下的，孤儿托管服务取消托管）
+try { reconcileStudio(); } catch (e) { console.error('[model-hub] Media Studio 对账失败：', e?.message || e); }
+// 老配置（管理员的 Claude 自定义服务、Media Studio 的「地址 + Key」服务）一次性并进模型中心；dimensio 的在它的扩展加载时已经并过
+try { migrateLegacyConfigs(); } catch (e) { console.error('[model-hub] 老配置并进模型中心失败：', e?.message || e); }
 
 const { gen: adminGen, adminCredential, authOk, getCookie, bearerToken, queryToken, authCookie, clearAuthCookie, userCookie, clearUserCookie } = createAuth(TOKEN, NO_AUTH, { tokenHash: TOKEN_HASH, isAdminSession,
   // 与 identify 同口径：多用户关着时只认服务账号
@@ -175,9 +199,8 @@ const identify = makeIdentify({ authOk, getCookie, bearerToken, queryToken, reso
 const identifySnap = makeIdentify({ authOk, getCookie, bearerToken, queryToken, resolveShare, resolveSnap });
 
 const router = createRouter();
-// 带插件票据、打到插件自己接口上的请求（下面两道 Origin 守卫对它放行）
-const pluginTicketReq = (req, url) => /^Plugin\s/i.test(String(req.headers.authorization || ''))
-  && (url.pathname.startsWith('/api/plugin/') || url.pathname === '/api/plugins/page-events');
+// 带着有效插件票据、打到插件自己接口上的请求（下面两道 Origin 守卫对它放行）
+const pluginTicketReq = validTicketRequest;
 
 // 公网预览（pv-<token>.<域>）的 Host 接管是插件（preview-host）：中间件带负的 order，插件启用得晚也照样排在下面的 CORS 之前
 // （见 plugins/catalog.mjs）。维护者部署的官网（根域 / www）不在核心里，由私有 overlay 的 registerRoutes 钩子挂（同样带负 order）；
@@ -191,7 +214,7 @@ router.use((req, res, url) => {
   if (url.pathname.startsWith('/api/')) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Bridge-UI');
     res.setHeader('Access-Control-Max-Age', '86400');
     // 防 admin 令牌经 ?token= 资源链接外泄到第三方 Referer / 隧道访问日志。
     res.setHeader('Referrer-Policy', 'no-referrer');
@@ -214,7 +237,7 @@ router.use((req, res, url) => {
     // 给 agent 用的接口（src/agent-api/）：只认请求头里的凭据、不认 cookie，没有 CSRF 面，跨域整个放开（不做上面的 Origin 检查）。
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Bridge-Key');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Bridge-Key, X-Bridge-UI');
     res.setHeader('Access-Control-Max-Age', '86400');
     res.setHeader('Referrer-Policy', 'no-referrer');
   }
@@ -245,7 +268,7 @@ if (NO_AUTH) {
 
 // Route registration order doesn't affect dispatch (paths are exact, not
 // prefix), but logical grouping helps grep.
-registerOverlayWeb(router);                                   // 私有 overlay 网页层：/app/_ov/*、/app/* 补缺、HTML 壳注入（必须在静态路由之前）
+registerHtmlShell(router);                                    // HTML 壳注入发行版声明（必须在静态路由之前）
 registerStaticRoutes(router);                                 // /, /index.html, /debug.html
 registerAuthRoutes(router, { adminCredential, adminGen, identify, getCookie, bearerToken, authCookie, clearAuthCookie, userCookie, clearUserCookie }); // /api/auth, /api/login, /api/register, /api/logout
 registerPairRoutes(router, { identify, adminGen, authCookie, userCookie, lanIPs, adminCredential, getCookie, bearerToken, clearAuthCookie, clearUserCookie }); // /api/pair/{new,wait,scan,approve,reject,claim} 扫码登录 + /api/pair/connect*、/api/pair/redeem 扫码配对（S1-2；票绑出示方那次登录、确认后替换原登录）
@@ -271,11 +294,17 @@ registerClaudeTaskRoutes(router, { identify: identifySnap }); // GET /api/claude
 registerMcpOAuthRoutes(router, { identify });                 // /api/mcp-oauth/* — 远程连接器 OAuth 授权（回调路由不要求登录，只认进行中流程的 state）
 registerClaudeArchiveRoutes(router, { identify });               // POST /api/claude/archive + GET /api/claude/search — 会话归档与全文搜索（登录身份，快照访客不开放）
 registerSessionCollabRoutes(router, { identify });            // /api/claude/proposals、/proposal/{start,dismiss}、/peer-hold — 「Claude 发起新会话」卡片与跨会话消息确认
+registerProjectModeRoutes(router, { identify });              // /api/claude/project、/project/{resolve,memory} — 项目对话的概览（项目说明、暂停、已解决、项目记忆）
+registerVertexCredentialRoutes(router, { identify });        // /api/vertex/credentials* — 主机的 Google 云凭据（仅管理员；模型中心的 Vertex 与 Media Studio 共用）
+registerModelHubRoutes(router, { identify });                // /api/model-hub/* — 设置 › 模型中心（Claude 与 dimensio 共用的模型服务、API 池、Vertex，仅主机管理员）
 registerClaudeProviderRoutes(router, { identify });          // /api/claude/providers/* — 设置 › Claude › 模型服务（自定义 API，仅主机管理员）
+registerDispatchRoutes(router, { identify: identifySnap });   // /api/claude/dispatch/* — 设置 › Claude › 子 agent 调用策略（鉴权同 /api/claude/settings：快照访客只读，图谱数据仅管理员）
 registerUiStateRoutes(router, { identify: identifySnap });    // /api/ui/{state,answer} — 工作区人机协同上行（视图上报 + 截图/草稿应答）
 registerDesktopHostRoutes(router, { identify });               // /api/desktop/browser-host — 桌面壳注册原生浏览器宿主（服务端与壳同机时）
 
 registerMediaFileRoutes(router, { identify });                // GET /api/vertex/media — 已生成媒体的只读服务（核心：Vertex 没装时历史图照样显示）
+registerGeminiRetiredRoutes(router);                          // /api/vertex/session*、sessions — Gemini 对话 11-04 下线，统一 410
+registerToolImageRoutes(router, { identify: identifySnap }); // GET /api/tool-image — 工具结果里的图片（状态行缩略图条），鉴权同 /api/session
 registerAdminRoutes(router, { authOk, adminCredential, adminGen }); // /api/admin/*, /api/lan, /api/capabilities
 
 registerAppUpdateRoutes(router, { authOk, identify, lanIPs }); // /api/app/{version,download,hello,server-info} + /download/android（手机扫码下载 App）
@@ -296,11 +325,11 @@ const server = http.createServer((req, res) => { trackRequest(req, res); router.
 // 插件挂的路由都在核心路由之后（精确路径不分先后；中间件按 order）。
 kernel.provide('router', router);
 kernel.provide('auth', { authOk, identify, identifySnap, adminGen, adminCredential, getCookie, bearerToken });
-kernel.provide('runtime', Object.freeze({ production: PRODUCTION, prodInstance: PROD_INSTANCE, noAuth: NO_AUTH, port: PORT, dataRoot: ROOT, programRoot: PROGRAM_ROOT }));
+kernel.provide('runtime', Object.freeze({ production: PRODUCTION, prodInstance: PROD_INSTANCE, noAuth: NO_AUTH, port: PORT, dataRoot: ROOT, programRoot: PROGRAM_ROOT, multiUser: !!FEATURES.multiUser }));
 kernel.provide('httpServer', server);
 await bootPlugins({ register: registerAll });
 
-// 私有 overlay 的接口（钩子 registerRoutes，没有 overlay / 没有这个钩子就什么都不挂）。见 runtime/overlay-web.mjs。
+// 私有 overlay 的接口（钩子 registerRoutes，没有 overlay / 没有这个钩子就什么都不挂）。见 runtime/overlay-hooks.mjs。
 await registerOverlayRoutes(router, { authOk, identify });
 
 // 'ready'：路由都挂完、开始监听之前（各插件的后台任务、agent 扩展的预热在这里起）。

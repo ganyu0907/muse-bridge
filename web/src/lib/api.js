@@ -12,8 +12,10 @@ import { apiUrl, noteNetFail, noteServerReachable, noteServerUnreachable, confir
 const GATEWAY_DOWN = (s) => s === 502 || s === 503 || s === 504 || (s >= 520 && s <= 530);
 import { storeGet, storeSet } from './store.js';
 import { hasNativeWorkspace, nativeWorkspaceList } from './nativeDesktop.js';
+import { status as statusStore } from './state.svelte.js';
 
 let token = storeGet('bridge-token');
+const UPLOAD_CHUNK = 32 * 1024 * 1024;   // uploadBlob 分段大小，远低于 Cloudflare 隧道 100MB 单请求上限
 const wsQuery = (ws) => ws ? '&ws=' + encodeURIComponent(ws) : '';
 const wsBody = (body, ws) => ws ? { ...body, ws } : body;
 
@@ -29,8 +31,14 @@ export function authHeaders(extra) {
   return h;
 }
 
+// 「这是 bridge 自己的界面发的」：授权 / 文件句柄 / 宿主中转这几组接口只认带这个头的请求（纵深防御）。
+// 只给这几组带：自定义头会让离线 apk 的跨源请求都要过预检，旧服务端的 Allow-Headers 里没有它，全量带就是整个 App 连不上旧服务端。
+const UI_ONLY_PATH = /^\/api\/plugins\/(?:grants(?:[?#]|$)|handles(?:[?#]|$)|host-requests\/)/;
+
 async function req(method, path, body, opts) {
   const headers = authHeaders();
+  // 只加在这里、不进 authHeaders()——PluginFrame 替插件页面代发用的是 authHeaders，加进去插件页面也就带上了
+  if (UI_ONLY_PATH.test(path)) headers['X-Bridge-UI'] = '1';
   let payload = body;
   const isRaw = body instanceof Blob || body instanceof ArrayBuffer || typeof body === 'string';
   if (body != null && !isRaw) {
@@ -101,22 +109,35 @@ export const api = {
   // 铸一个「挂载文件夹」的根目录，返回 {dirName, path, name}；随后每个文件带 fdir/frel 传进去。
   uploadFolderInit: (name) => req('POST', '/api/upload/folder', { name }),
   // fdir/frel：把文件落进 uploads/<fdir>/<frel>，保住原目录结构（Claude 才能按原样 Glob/Read）。
-  uploadBlob: (name, blob, { onProgress, timeout = 120000, fdir = '', frel = '' } = {}) => new Promise((resolve, reject) => {
+  // 大于 UPLOAD_CHUNK 的按段顺序发（同一 id，服务端追加写，最后一段 last=1 才落成正式文件）：
+  // Cloudflare 隧道单请求体封顶 100MB，整块单发的大视频会被它直接拒掉。每段超时至少按 50KB/s 给足。
+  uploadBlob: async (name, blob, { onProgress, timeout = 120000, fdir = '', frel = '' } = {}) => {
     const id = 'fb' + Math.random().toString(36).slice(2, 12);
-    const xhr = new XMLHttpRequest();
     const folder = fdir && frel ? `&fdir=${encodeURIComponent(fdir)}&frel=${encodeURIComponent(frel)}` : '';
-    xhr.open('POST', apiUrl(`/api/upload-chunk?id=${id}&last=1&name=${encodeURIComponent(name)}${folder}`));
-    const h = authHeaders(); for (const k in h) xhr.setRequestHeader(k, h[k]);
-    xhr.timeout = timeout;
-    if (xhr.upload) xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded / Math.max(1, e.total)); };
-    xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) { try { resolve(JSON.parse(xhr.responseText)); } catch { reject(new Error('bad response')); } }
-      else { noteNetFail(); reject(new Error('HTTP ' + xhr.status)); }
-    };
-    xhr.onerror = () => { noteNetFail(); reject(new Error('network error')); };
-    xhr.ontimeout = () => reject(new Error('timeout'));
-    xhr.send(blob);
-  }),
+    const total = Math.max(1, blob.size);
+    let sent = 0, result = null;
+    do {
+      const piece = blob.size > UPLOAD_CHUNK ? blob.slice(sent, sent + UPLOAD_CHUNK) : blob;
+      const last = sent + piece.size >= blob.size;
+      const base = sent;
+      result = await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', apiUrl(`/api/upload-chunk?id=${id}&last=${last ? 1 : 0}&name=${encodeURIComponent(name)}${folder}`));
+        const h = authHeaders(); for (const k in h) xhr.setRequestHeader(k, h[k]);
+        xhr.timeout = Math.max(timeout, 120000 + Math.ceil(piece.size / 50));
+        if (xhr.upload) xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress((base + e.loaded) / total); };
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) { try { resolve(JSON.parse(xhr.responseText)); } catch { reject(new Error('bad response')); } }
+          else { noteNetFail(); reject(new Error('HTTP ' + xhr.status)); }
+        };
+        xhr.onerror = () => { noteNetFail(); reject(new Error('network error')); };
+        xhr.ontimeout = () => reject(new Error('timeout'));
+        xhr.send(piece);
+      });
+      sent += piece.size;
+    } while (sent < blob.size);
+    return result;
+  },
 
   // conversations
   // keep：侧栏组内翻页拿回来的老会话 id——服务端回 gone（其中已不在活跃列表里的），前端据此摘掉幽灵行
@@ -153,7 +174,9 @@ export const api = {
   restoreQuickChat: (id) => req('POST', '/api/claude/quick/restore', { id }),
 
   // live turn（多对话并发：status 可按会话取 context；stop 可点名停某一轮）
-  status: (sessionId) => req('GET', '/api/status' + (sessionId ? '?session=' + encodeURIComponent(sessionId) : '')),
+  // noFiveHour（激活号没有 5 小时限额，部分 Ultra）在这里统一落进 status，各处取额度快照的地方就不用逐个记。
+  status: (sessionId) => req('GET', '/api/status' + (sessionId ? '?session=' + encodeURIComponent(sessionId) : ''))
+    .then((d) => { if (d && 'noFiveHour' in d) statusStore.noFiveHour = !!d.noFiveHour; return d; }),
   commands: () => req('GET', '/api/commands'),   // 斜杠命令表 {commands:[{name,description,argumentHint}], terminal:[], at}
   active: () => req('GET', '/api/active'),
   // release:true =「结束等待」（这一轮只是挂着等后台任务）：服务端以暂存 result 正常定局，
@@ -181,11 +204,17 @@ export const api = {
   // 桌面客户端的默认工作空间直接走主进程预热索引：不经过 HTTP、不闪 loading，
   // 并由 fs.watch 主动失效。项目侧栏传了 ws（任意项目绝对路径）时仍走服务端权限边界。
   // opts.q：按名字在整个目录里筛（服务端先筛后截，上千项被截断的目录靠它找到后面的项）。
+  // opts.offset / opts.limit：分页（大目录滚到底接着要下一批；刷新时按已加载的量一次要回来），只走服务端
   files: (path, ws, opts) => {
-    const q = opts?.q ? '&q=' + encodeURIComponent(opts.q) : '';
+    let q = opts?.q ? '&q=' + encodeURIComponent(opts.q) : '';
+    if (opts?.offset) q += '&offset=' + opts.offset;
+    if (opts?.limit) q += '&limit=' + opts.limit;
     const http = () => req('GET', '/api/files?path=' + encodeURIComponent(path || '') + wsQuery(ws) + q, null, opts);
     return !ws && !q && hasNativeWorkspace() ? nativeWorkspaceList(path).catch(http) : http();
   },
+  // 列表的二次补充元数据：{ items: { 名字: { w, h, dur, n } }, pending }（图片宽高 / 音视频时长 / 文件夹项目数）；
+  // pending > 0 表示服务端还在算，隔一会儿再要一次
+  filesMeta: (path, ws) => req('GET', '/api/files/meta?path=' + encodeURIComponent(path || '') + wsQuery(ws)),
   mkdir: (path, name, ws) => req('POST', '/api/files/mkdir', wsBody({ path, name }, ws)),
   // 新建文本文件（只建不覆盖：同名已存在 → 409 'exists'）
   newFile: (path, name, ws, content = '') => req('POST', '/api/files/newfile', wsBody({ path, name, content }, ws)),
@@ -233,17 +262,5 @@ export const api = {
   codexProjects: () => req('GET', '/api/codex/projects'),
   createCodexProject: (name, path) => req('POST', '/api/codex/project/create', { name, path }),
 
-  // —— Vertex (Gemini)：对话历史 + 媒体（图像/视频/语音/音乐）——
-  vertexSessions: () => req('GET', '/api/vertex/sessions'),
-  vertexSession: (id) => req('GET', '/api/vertex/session?id=' + encodeURIComponent(id)),
-  deleteVertexSession: (id) => req('POST', '/api/vertex/session/delete', { id }),
-  vertexImage: (b) => req('POST', '/api/vertex/image', b),   // 同步 JSON → {ok,id,url}
-  vertexImageChat: (b) => req('POST', '/api/vertex/image-chat', b),   // 多轮对话式编辑 → {ok,id,url,sessionId}
-  vertexImageChats: () => req('GET', '/api/vertex/image-chats'),             // 图像会话列表 → {sessions:[{id,coverId,title,count,mtime}]}
-  vertexImageChatSession: (id) => req('GET', '/api/vertex/image-chat/session?id=' + encodeURIComponent(id)), // 还原整链 → {id,turns}
-  deleteVertexImageChat: (id) => req('POST', '/api/vertex/image-chat/delete', { id }),   // 删整条图像会话
-  vertexTTS: (b) => req('POST', '/api/vertex/tts', b),       // 同步 JSON → {ok,id,url}
-  vertexMediaList: (kind) => req('GET', '/api/vertex/' + kind + 's'),       // images|videos|audios|musics
-  deleteVertexMedia: (kind, id) => req('POST', '/api/vertex/' + kind + '/delete', { id }), // image|video|audio|music
-  // 注：视频(Veo)/音乐(Lyria) 生成是 SSE 进度流，在 lib/vertexMedia 控制器里用 fetch 读流，不走 req()。
+  // Media Studio 的接口（/api/studio/*）在扩展自己的 modules/studio/api.js 里；Gemini 对话（/api/vertex/session*）11-04 下线。
 };

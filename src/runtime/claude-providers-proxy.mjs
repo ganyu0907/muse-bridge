@@ -4,8 +4,8 @@
 // 路径里带着「这一轮用哪个服务、哪个模型、哪一档思考」——它们本来就进停放复用签名（换了就冷起），
 // 放进地址里就不用另设旁路。每个请求现读注册表：改参数、换 Key、换地址都立即对下一个请求生效。
 //
-//   /v1/messages              改写参数 → Anthropic 协议原样流式转发；OpenAI 协议整体翻译（含流式）
-//   /v1/messages/count_tokens Anthropic 协议转发，失败或 OpenAI 协议就粗估
+//   /v1/messages              改写参数 → Anthropic 协议原样流式转发；OpenAI / Gemini 原生协议整体翻译（含流式；Gemini 的见 claude-providers-gemini.mjs）
+//   /v1/messages/count_tokens Anthropic 协议转发，失败或别的协议就粗估
 //   /v1/models                回本服务配置的模型
 //
 // 只在还没开始往回写时重试（429 / 5xx / 网络错）；CLI 断开就掐掉上游请求，别在后台继续烧钱。
@@ -23,15 +23,26 @@ import { Agent } from 'undici';
 import { HOST_OWNER, isMemberOwner, providerProxyForced, getProvider, findProvider, providerKey, resolveCustomModel, resolveSubagentModel, customModelId, customSupportsFast, fastCapableProvider, fastProbe, recordFastProbe } from './claude-providers.mjs';
 import { assertPublicUrl, publicDispatcher } from './public-net.mjs';
 import { applyModelMiddleware, hasModelMiddleware } from './model-services.mjs';
+import { KEEPALIVE, withWarm, fetchReconnect, textWithin } from './upstream-conn.mjs';
 import { emitBridgeEvent } from '../plugins/events.mjs';
+import { ensurePublicKnown } from './model-public-catalog.mjs';
 import { isAutoModel, resolveAuto, applyAutoTarget } from './model-ratings.mjs';
 import { applyParams, pickTarget, keepsBetas, isOfficial, toOpenAI, openAIReasoning, OpenAIStream, fromOpenAI, estimateTokens } from './claude-providers-transform.mjs';
+import { toGemini, fromGemini, GeminiStream, wantsSearch } from './claude-providers-gemini.mjs';
 // 型号知识 / 报错解读 / 检测与探测的判读和 dimensio 的自定义服务共用（src/model-knowledge/）
-import { guessModel, siblingBaseUrls, anthropicUrl, openaiUrl, parseModelList, modelIdOf, labelOf, modelsUrlCandidates } from '../model-knowledge/knowledge.mjs';
-import { vendorText, classifyProbe as classify, pickDetect, parseLimit, parseEffortList, looksNotChat, mentionsModel, endpointHint, RED_PNG } from '../model-knowledge/diagnose.mjs';
+import { guessModel, routeOf, isOffTier, siblingBaseUrls, anthropicUrl, openaiUrl, geminiUrl, parseModelList, modelIdOf, labelOf, modelsUrlCandidates } from '../model-knowledge/knowledge.mjs';
+import { vendorText, classifyProbe as classify, pickDetect, parseLimit, parseEffortList, looksNotChat, looksBilling, mentionsModel, endpointHint, protocolName, RED_PNG } from '../model-knowledge/diagnose.mjs';
 export { parseLimit, parseEffortList };
 
-const DIRECT = new Agent({ connect: { timeout: 30_000 } });   // 「不走出站代理」的服务用它直连
+// 关不掉思考的型号：标了「不发参数也会思考」，或档位表里压根没有关闭档（GPT-6、Grok、Muse 这类必须思考的）——
+// 推理 token 算在输出上限里，只给 64 会整段被推理吃光、回一个空回复
+// 翻译回 Anthropic 口径的用量（input 不含缓存读写）→ 日志条目：inTok 是输入总量，缓存读写另报
+const logUsage = (u) => {
+  const r = (u && u.cache_read_input_tokens) || 0, w = (u && u.cache_creation_input_tokens) || 0;
+  return { inTok: ((u && u.input_tokens) || 0) + r + w, outTok: (u && u.output_tokens) || 0, ...(r ? { cacheRead: r } : {}), ...(w ? { cacheWrite: w } : {}) };
+};
+const thinksAnyway = (m) => !!m && (m.alwaysThinks || (Array.isArray(m.efforts) && m.efforts.length > 0 && !m.efforts.some((t) => isOffTier(t.id))));
+const DIRECT = withWarm(new Agent({ ...KEEPALIVE, connect: { timeout: 30_000 } }));   // 「不走出站代理」的服务用它直连
 const RETRY_STATUS = new Set([408, 409, 429, 500, 502, 503, 504, 529]);
 const DROP_RES = new Set(['connection', 'keep-alive', 'transfer-encoding', 'content-encoding', 'content-length']);
 
@@ -93,7 +104,9 @@ export async function ensureFastProbes(provider) {
         body: JSON.stringify({ model: m.id, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }], speed: 'fast' }),
       });
       const text = await up.text().catch(() => '');
-      const verdict = up.ok ? true : up.status === 429 && /fast[ _-]?mode/i.test(text) ? true : up.status === 400 && SPEED_UNSUPPORTED.test(text) ? false : null;
+      // 200 还要看应答里实际跑的速度：Opus 4.6 带 speed 照样 200，但按标准速度跑（usage.speed 是 standard）
+      const ranFast = () => { try { const sp = JSON.parse(text)?.usage?.speed; return sp === undefined || sp === 'fast'; } catch { return true; } };
+      const verdict = up.ok ? ranFast() : up.status === 429 && /fast[ _-]?mode/i.test(text) ? true : up.status === 400 && SPEED_UNSUPPORTED.test(text) ? false : null;
       if (verdict === null) probeRetryAt.set(m.id, Date.now() + 10 * 60_000);
       else { noteProbe(m.id, verdict); n++; }
     } catch { probeRetryAt.set(m.id, Date.now() + 10 * 60_000); }
@@ -115,11 +128,13 @@ export function providerLog(pid, owner) { return logs.get((owner || HOST_OWNER) 
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function authHeaders(provider, key) {
+export function authHeaders(provider, key) {
   if (!key || provider.authStyle === 'none') return {};
-  return provider.authStyle === 'bearer' ? { authorization: 'Bearer ' + key } : { 'x-api-key': key };
+  return provider.authStyle === 'bearer' ? { authorization: 'Bearer ' + key } : provider.authStyle === 'goog' ? { 'x-goog-api-key': key } : { 'x-api-key': key };
 }
-function customHeaders(provider) {
+// 发给插件提供的服务的请求带上「谁在调」（12-04，本机模型插件据此记请求来源）；别的服务不带
+const agentHeader = (provider) => (provider.plugin ? { 'x-bridge-agent': 'claude' } : {});
+export function customHeaders(provider) {
   const h = {};
   for (const x of provider.headers || []) h[x.name.toLowerCase()] = x.value;
   return h;
@@ -127,9 +142,10 @@ function customHeaders(provider) {
 
 /**
  * 发一次上游请求（带超时、可选直连、有限重试）。返回 fetch Response；失败抛带 status 的错。
+ * agy 的外接模型（modules/agy/server/byok/）也用它和上面两个取头的函数：同一套重试、超时与出站规则。
  * 超时只管到「响应头回来」：流式回答可以跑很久。
  */
-async function upstreamFetch(provider, url, init, signal) {
+export async function upstreamFetch(provider, url, init, signal) {
   const tries = 1 + (provider.retries ?? 2);
   // 成员的服务：地址得是公网；直连时用连接那一刻再查地址的 dispatcher，走出站代理时 DNS 在代理那边，只能靠这道先查
   const member = isMemberOwner(provider.owner);
@@ -146,7 +162,14 @@ async function upstreamFetch(provider, url, init, signal) {
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => ac.abort(new Error('timeout')), (provider.timeoutSec || 600) * 1000);
     try {
-      const res = await fetch(url, { ...init, signal: ac.signal, redirect: 'manual', ...(dispatcher ? { dispatcher } : {}) });
+      let res = await fetchReconnect(url, { ...init, signal: ac.signal, redirect: 'manual', ...(dispatcher ? { dispatcher } : {}) });
+      // 429 里混着「余额不足」（智谱 1113、OpenAI insufficient_quota）：重试没用，直接交回去改写成人话
+      if (res.status === 429) {
+        const text = await textWithin(res);
+        clearTimeout(timer);
+        res = new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers });
+        if (looksBilling(429, text)) return res;
+      }
       clearTimeout(timer);
       if (RETRY_STATUS.has(res.status) && i < tries - 1) {
         const ra = parseFloat(res.headers.get('retry-after') || '');
@@ -203,12 +226,18 @@ export function lentMessage(provider, message) {
  * 人话不以「模型服务「名字」」开头：聊天错误卡的标题已经带了服务名（claude.mjs customErrorCard），英文界面按整句模式
  * 翻译时两段都以它开头会互相吞（i18n/en/claude-providers.js 里的模式键）。
  */
-export function upstreamError(provider, url, status, text) {
+// model：这次请求的型号 id——聚合站的下架 / 没权限报错常常只念型号名、不带「model」字样（OpenRouter：「No endpoints found for <型号>」），
+// 不带它会被误判成「接口地址不对」。
+export function upstreamError(provider, url, status, text, model = '') {
   const v = vendorText(text);
-  const where = `POST ${url}`;
-  const fix = `去「设置 › Claude › 模型服务 › ${provider.name}」`;
-  if (status === 404 && !(v.json && mentionsModel(v.msg))) {
-    const kind = provider.protocol === 'openai' ? 'OpenAI Chat Completions' : 'Anthropic Messages';
+  // 模型中心发布的服务：地址是本机网关（带随机键），既不是用户填的、也不该出现在报错里，改不了的地方也别指过去
+  const hub = !!provider.plugin;
+  const where = hub ? '上游' : `POST ${url}`;
+  const fix = hub ? `去「设置 › 模型中心 › ${provider.name}」` : `去「设置 › Claude › 模型服务 › ${provider.name}」`;
+  // 余额不足（含披着 429 的）：改成 400，CLI 不再按限流反复重试，错误卡上也说得清
+  if (looksBilling(status, text)) return { status: 400, type: 'invalid_request_error', message: `这把 API Key 余额不足或额度用完了（${status}）${v.msg ? '：' + v.msg : ''}。到服务商那边充值后再试。` };
+  if (status === 404 && !(v.json && mentionsModel(v.msg, model))) {
+    const kind = protocolName(provider.protocol);
     const hint = endpointHint(provider.protocol, provider.baseUrl);
     return { status: 400, type: 'invalid_request_error', message: `接口地址不对：${where} 返回 404，这里不是 ${kind} 接口。${hint}${fix}改地址，或点「检测连接」一键识别。` };
   }
@@ -320,7 +349,7 @@ async function handle(req, res) {
 
   try {
     if (provider.protocol === 'anthropic') {
-      const headers = { 'content-type': 'application/json', 'anthropic-version': req.headers['anthropic-version'] || '2023-06-01', ...customHeaders(provider), ...authHeaders(provider, apiKey) };
+      const headers = { 'content-type': 'application/json', 'anthropic-version': req.headers['anthropic-version'] || '2023-06-01', ...customHeaders(provider), ...authHeaders(provider, apiKey), ...agentHeader(provider) };
       if (keepsBetas(provider) && req.headers['anthropic-beta']) headers['anthropic-beta'] = req.headers['anthropic-beta'];
       const upUrl = anthropicUrl(provider.baseUrl, '/v1/messages');
       // speed 离了 beta 头也是 400
@@ -349,7 +378,7 @@ async function handle(req, res) {
       if (!up) up = await send(useFast, provider);
       if (!up.ok) {
         const text = await up.text().catch(() => '');
-        const mapped = upstreamError(provider, upUrl, up.status, text);
+        const mapped = upstreamError(provider, upUrl, up.status, text, target.id);
         if (mapped) { fail(mapped.status, mapped.message, mapped.type); return; }
         note(provider, { ...logBase, status: up.status, ms: Date.now() - t0, error: text.slice(0, 300) });
         const h = {}; up.headers.forEach((v, k) => { if (!DROP_RES.has(k)) h[k] = v; });
@@ -382,51 +411,60 @@ async function handle(req, res) {
       return;
     }
 
-    // —— OpenAI 协议：整体翻译 ——
-    const oai = openAIReasoning(toOpenAI(out, provider, target), target, eff);
-    // 额外请求体在 Anthropic 形状上合并过了；OpenAI 专属字段（如 reasoning、provider）也该能写进来——
-    // 约定：额外请求体里的 openai 子对象原样并进翻译后的请求。
-    const extraOai = out.openai && typeof out.openai === 'object' ? out.openai : null;
-    if (extraOai) Object.assign(oai, extraOai);
-    const headers = { 'content-type': 'application/json', ...customHeaders(provider), ...authHeaders(provider, apiKey) };
-    const upUrl = openaiUrl(provider.baseUrl, '/chat/completions');
-    const up = await upstreamFetch(provider, upUrl, { method: 'POST', headers, body: JSON.stringify(oai) }, ac.signal);
+    // —— OpenAI / Gemini 协议：整体翻译 ——
+    const gem = provider.protocol === 'gemini';
+    let upBody, upUrl;
+    if (gem) {
+      // 档位、额外请求体里的 gemini 子对象都在 toGemini 里落
+      upBody = toGemini(out, provider, target, eff);
+      upUrl = geminiUrl(provider.baseUrl, target.id, !!out.stream);    } else {
+      upBody = openAIReasoning(toOpenAI(out, provider, target), target, eff);
+      // 额外请求体在 Anthropic 形状上合并过了；OpenAI 专属字段（如 reasoning、provider）也该能写进来——
+      // 约定：额外请求体里的 openai 子对象原样并进翻译后的请求。
+      const extraOai = out.openai && typeof out.openai === 'object' ? out.openai : null;
+      if (extraOai) Object.assign(upBody, extraOai);
+      upUrl = openaiUrl(provider.baseUrl, '/chat/completions');
+    }
+    const headers = { 'content-type': 'application/json', ...customHeaders(provider), ...authHeaders(provider, apiKey), ...agentHeader(provider) };
+    const up = await upstreamFetch(provider, upUrl, { method: 'POST', headers, body: JSON.stringify(upBody) }, ac.signal);
     if (!up.ok) {
       const text = await up.text().catch(() => '');
-      const mapped = upstreamError(provider, upUrl, up.status, text);
+      const mapped = upstreamError(provider, upUrl, up.status, text, target.id);
       if (mapped) { fail(mapped.status, mapped.message, mapped.type); return; }
       fail(up.status, `上游返回 ${up.status}：${vendorText(text).msg}`);
       return;
     }
-    if (!oai.stream) {
+    if (!out.stream) {
       const j = await up.json();
-      const msg = fromOpenAI(j, target.id);
-      note(provider, { ...logBase, status: 200, ms: Date.now() - t0, inTok: msg.usage.input_tokens, outTok: msg.usage.output_tokens });
+      const msg = gem ? fromGemini(j, target.id, { search: wantsSearch(out) }) : fromOpenAI(j, target.id);
+      note(provider, { ...logBase, status: 200, ms: Date.now() - t0, ...logUsage(msg.usage) });
       sendJson(res, 200, msg);
       return;
     }
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-    const tr = new OpenAIStream(target.id);
+    const tr = gem ? new GeminiStream(target.id, { search: wantsSearch(out) }) : new OpenAIStream(target.id);
     const dec = new TextDecoder();
     let buf = '', firstMs = 0;
     const flush = (line) => {
+      // 上游的 SSE 注释行（本机模型插件加载 / 排队时每 5 秒一行）：给 CLI 补 message_start + 发 ping 保活（OpenAIStream.keepalive）
+      if (line.startsWith(':')) { const k = tr.keepalive(); if (k) res.write(k); return; }
       if (!line.startsWith('data:')) return;
       const d = line.slice(5).trim();
       if (!d || d === '[DONE]') return;
       let j; try { j = JSON.parse(d); } catch { return; }
+      if (!firstMs) firstMs = Date.now() - t0;   // 首字按第一块真数据算，不算保活注释
       if (j.error) { res.write(tr.error(j.error.message || JSON.stringify(j.error))); return; }
       const s = tr.push(j);
       if (s) res.write(s);
     };
     for await (const c of up.body) {
-      if (!firstMs) firstMs = Date.now() - t0;
       buf += dec.decode(c, { stream: true });
       let i;
       while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i).replace(/\r$/, ''); buf = buf.slice(i + 1); flush(line); }
     }
     if (buf.trim()) flush(buf.trim());
     res.end(tr.end());
-    note(provider, { ...logBase, status: 200, ms: Date.now() - t0, firstMs, inTok: tr.usage.input_tokens, outTok: tr.usage.output_tokens });
+    note(provider, { ...logBase, status: 200, ms: Date.now() - t0, firstMs, ...logUsage(tr.usage) });
   } catch (e) {
     if (e && e.aborted) { note(provider, { ...logBase, status: 499, ms: Date.now() - t0, error: '客户端中止' }); return; }
     if (res.headersSent) {
@@ -489,6 +527,10 @@ export async function providerEngineEnv(base, { provider, model, effort, fast = 
   // 以前两边叠加（CLI 默认 10 次 × 代理 3 次），上游持续 503 时要干等好几分钟才报错。
   env.CLAUDE_CODE_MAX_RETRIES = '1';
   env.API_TIMEOUT_MS = String(((provider.timeoutSec || 600) + 30) * 1000);
+  // 本机模型（插件标了 local）：加载 / 排队期间上游只发保活注释，CLI 的流空闲看门狗只靠合成心跳撑约 300 秒 + 空闲上限，
+  // 默认 300 秒的空闲上限不够等大模型加载，按服务的超时放宽（CLI 字节层看门狗也跟它走、自己夹到 ≤1800 秒）
+  // 别的模型不动它（部署方自己在环境里设的照旧生效）
+  if (model.local === true) env.CLAUDE_STREAM_IDLE_TIMEOUT_MS = String(Math.min(1800, Math.max(300, provider.timeoutSec || 600)) * 1000);
   env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
   if (!provider.compat?.promptCaching) env.DISABLE_PROMPT_CACHING = '1'; else delete env.DISABLE_PROMPT_CACHING;
   // 提示缓存 TTL：CLI 没设时「订阅号 1 小时、API Key 5 分钟」——主对话每轮带 ~10 万 token 的系统提示+工具定义，
@@ -521,10 +563,10 @@ async function getModelsAt(p, url, headers) {
 export async function fetchRemoteModels(draft) {
   const key = keyOf(draft);
   const p = quick(draft);
-  const isA = p.protocol !== 'openai';
+  const isA = p.protocol === 'anthropic';
   const base = String(p.baseUrl || '').replace(/\/+$/, '');
-  // 主地址 + 备选地址（…/anthropic → …/v1、…/models、根下的 /v1/models；共用模块 modelsUrlCandidates）
-  const [primary, ...alts] = modelsUrlCandidates(isA ? 'anthropic' : 'openai', base);
+  // 主地址 + 备选地址（…/anthropic → …/v1、…/models、根下的 /v1/models；Gemini 只有 …/models?pageSize=1000；共用模块 modelsUrlCandidates）
+  const [primary, ...alts] = modelsUrlCandidates(p.protocol === 'gemini' ? 'gemini' : isA ? 'anthropic' : 'openai', base);
   const headers = { ...(isA ? { 'anthropic-version': '2023-06-01' } : {}), ...customHeaders(p), ...authHeaders(p, key) };
   let r = await getModelsAt(p, primary, headers);
   if (!r.ok && (r.status === 404 || r.status === 405 || !r.status || /JSON|格式/.test(r.text))) {
@@ -534,11 +576,14 @@ export async function fetchRemoteModels(draft) {
       try { const a = await getModelsAt(p, u, { ...customHeaders(p), ...both }); if (a.ok) { r = a; break; } } catch {}
     }
   }
+  if (r.ok) await ensurePublicKnown(r.list.map(modelIdOf).filter(Boolean));   // 型号表不认识的新模型：先去公开目录拉一次
   if (!r.ok) throw Object.assign(new Error(`拉取模型列表失败（${r.status || '网络错误'}）：${vendorText(r.text).msg}`), { status: 502 });
   return r.list.map((x) => {
     const id = modelIdOf(x);
     if (!id) return null;
-    return { id, label: labelOf(x, id), ...guessModel(id, { protocol: p.protocol, api: x }) };
+    // Gemini 的列表连向量、生图一起给，带着能做什么：不能 generateContent 的不列
+    if (x && Array.isArray(x.supportedGenerationMethods) && !x.supportedGenerationMethods.includes('generateContent')) return null;
+    return { id, label: labelOf(x, id), ...guessModel(id, { protocol: p.protocol, api: x, route: routeOf(p.baseUrl) }) };
   }).filter(Boolean).slice(0, 1000);
 }
 
@@ -559,7 +604,10 @@ async function callOnce(provider, model, key, { messages, maxTokens = 256, tier 
   if (body.thinking && body.thinking.budget_tokens && body.thinking.budget_tokens >= maxTokens) body.max_tokens = body.thinking.budget_tokens + 256;
   const t0 = Date.now();
   let url, init;
-  if (provider.protocol === 'openai') {
+  if (provider.protocol === 'gemini') {
+    url = geminiUrl(provider.baseUrl, m.id, false);
+    init = { method: 'POST', headers: { 'content-type': 'application/json', ...customHeaders(provider), ...authHeaders(provider, key) }, body: JSON.stringify(toGemini({ ...body, stream: false }, prov, m, effort)) };
+  } else if (provider.protocol === 'openai') {
     const oai = openAIReasoning(toOpenAI({ ...body, stream: false }, prov, m), m, effort);
     if (body.openai && typeof body.openai === 'object') Object.assign(oai, body.openai);
     if (oaiPatch) Object.assign(oai, oaiPatch);
@@ -573,7 +621,7 @@ async function callOnce(provider, model, key, { messages, maxTokens = 256, tier 
   const text = await up.text().catch(() => '');
   let json = null; try { json = JSON.parse(text); } catch {}
   let msg = null;
-  if (up.ok && json) msg = provider.protocol === 'openai' ? fromOpenAI(json, m.id) : json;
+  if (up.ok && json) msg = provider.protocol === 'openai' ? fromOpenAI(json, m.id) : provider.protocol === 'gemini' ? fromGemini(json, m.id) : json;
   return { status: up.status, ok: up.ok && !!json, json, text, url, ms: Date.now() - t0, msg, effort };
 }
 const replyOf = (msg) => ((msg && msg.content) || []).filter((b) => b && b.type === 'text').map((b) => b.text).join('').trim();
@@ -596,14 +644,14 @@ export async function testProvider({ id, owner, draft, model: modelId } = {}) {
   // 失败也记进「最近请求」（只记已存的服务），设置页的状态点和日志才说得清是哪一次坏的
   const failed = (status, error, effort = '') => { if (pid) note(provider, { model: model.id, effort, stream: false, status: status || 502, ms: Date.now() - t0, error: String(error).slice(0, 300), test: true }); return { ok: false, status, ms: Date.now() - t0, model: model.id, error }; };
   try {
-    const r = await callOnce(provider, { ...model, enabled: true }, key, { messages: [{ role: 'user', content: '只回复两个字母：OK' }], maxTokens: model.alwaysThinks ? 1024 : 64, tier: '', keepPolicy: true, timeoutSec: Math.min(provider.timeoutSec || 600, 120) });
+    const r = await callOnce(provider, { ...model, enabled: true }, key, { messages: [{ role: 'user', content: '只回复两个字母：OK' }], maxTokens: thinksAnyway(model) ? 1024 : 64, tier: '', keepPolicy: true, timeoutSec: Math.min(provider.timeoutSec || 600, 120) });
     if (!r.ok) {
-      const mapped = upstreamError(provider, r.url, r.status, r.text);
+      const mapped = upstreamError(provider, r.url, r.status, r.text, model.id);
       return failed(r.status, mapped ? mapped.message : r.text.slice(0, 800), r.effort || '');
     }
     const msg = r.msg;
     const res = { ok: true, status: 200, ms: Date.now() - t0, model: model.id, reply: replyOf(msg).slice(0, 200), thinking: thoughtOf(msg), usage: msg.usage || null };
-    if (pid) note(provider, { model: model.id, effort: r.effort || '', stream: false, status: 200, ms: res.ms, inTok: msg.usage?.input_tokens || 0, outTok: msg.usage?.output_tokens || 0, test: true });
+    if (pid) note(provider, { model: model.id, effort: r.effort || '', stream: false, status: 200, ms: res.ms, ...logUsage(msg.usage), test: true });
     return res;
   } catch (e) {
     return failed((e && e.status) || 0, (e && e.message) || String(e));
@@ -625,12 +673,17 @@ export async function detectProtocol(draft) {
   const bases = siblingBaseUrls(draft.baseUrl).slice(0, 5);
   const tries = [];
   for (const b of bases) for (const protocol of ['anthropic', 'openai']) tries.push({ protocol, baseUrl: b });
+  // Gemini 原生接口：Google 的地址（…/v1beta）或者当前就选的 Gemini，才多试这一种
+  const trimSlash = (s) => String(s || '').replace(/\/+$/, '');
+  const googleish = (b) => { try { return /(^|\.)googleapis\.com$/.test(new URL(b).hostname) || /\/v1beta$/.test(b); } catch { return false; } };
+  for (const b of bases) if (draft.protocol === 'gemini' ? trimSlash(b) === trimSlash(draft.baseUrl) : googleish(b) && !/\/openai$/.test(b)) tries.push({ protocol: 'gemini', baseUrl: b });
   const results = await Promise.all(tries.map(async (t) => {
-    const authStyle = draft.authStyle === 'none' ? 'none' : t.protocol === draft.protocol ? draft.authStyle : t.protocol === 'openai' ? 'bearer' : 'x-api-key';
+    const authStyle = draft.authStyle === 'none' ? 'none' : t.protocol === draft.protocol ? draft.authStyle : t.protocol === 'openai' ? 'bearer' : t.protocol === 'gemini' ? 'goog' : 'x-api-key';
     const p = quick({ ...draft, ...t, authStyle }, 15);
     const isA = t.protocol === 'anthropic';
-    const url = isA ? anthropicUrl(t.baseUrl, '/v1/messages') : openaiUrl(t.baseUrl, '/chat/completions');
-    const body = { model: probeModel, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] };
+    const gem = t.protocol === 'gemini';
+    const url = gem ? geminiUrl(t.baseUrl, probeModel, false) : isA ? anthropicUrl(t.baseUrl, '/v1/messages') : openaiUrl(t.baseUrl, '/chat/completions');
+    const body = gem ? { contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { maxOutputTokens: 1 } } : { model: probeModel, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] };
     const headers = { 'content-type': 'application/json', ...(isA ? { 'anthropic-version': '2023-06-01' } : {}), ...customHeaders(p), ...authHeaders(p, key) };
     const t0 = Date.now();
     try {
@@ -645,7 +698,7 @@ export async function detectProtocol(draft) {
 }
 
 // —— 探测一个模型的能力（真打几次，只给管理员；花费很小：都是一两句话的请求）——
-// 8×8 红图、输出上限 / 可选档位的报文解读在共用模块（RED_PNG、parseLimit、parseEffortList、looksNotChat）
+// 32×32 红图、输出上限 / 可选档位的报文解读在共用模块（RED_PNG、parseLimit、parseEffortList、looksNotChat）
 
 export async function probeModel(draft, model) {
   const key = keyOf(draft);

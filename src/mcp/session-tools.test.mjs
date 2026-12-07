@@ -404,6 +404,62 @@ test('提议卡落卡时就定下 use_worktree：省略 = 这个会话在 worktr
   assert.equal(P.getProposal(ctx, id).useWorktree, false);
 });
 
+test('start_session 的说明不超过常驻工具的 4096 个字符；各参数怎么填写在参数自己的 describe 里', async () => {
+  // CLI 对常驻工具的说明只留前 4096 个字符、多出来的不报错直接丢。说明不随运行模式插件、dimensio 开关、名额变长
+  const { startDesc, START_DESC_MAX } = await import('./session-tools.mjs');
+  for (const policy of ['ask', 'direct', 'onRequest']) {
+    for (const n of [4, 99]) assert.ok(startDesc(policy, n).length <= START_DESC_MAX, `${policy} 档 ${startDesc(policy, n).length} 个字符`);
+  }
+  for (const policy of ['ask', 'direct']) {
+    const t = setup(policy).instance._registeredTools.start_session;
+    assert.ok(t.description.length <= START_DESC_MAX, `${policy} 档 ${t.description.length} 个字符`);
+    assert.doesNotMatch(t.description, /use_worktree|UTF-8 or GBK/);   // 参数清单不在正文里再列一遍
+    const shape = t.inputSchema.def?.shape || t.inputSchema.shape || {};
+    assert.match(shape.use_worktree.description, /branch tip \(commit first\)/);
+    assert.match(shape.files.description, /UTF-8 or GBK/);
+    assert.match(shape.project.description, /CLAUDE\.md and memory/);
+    assert.match(shape.context.description, /copy of this conversation/);
+  }
+});
+
+test('start_session 的 model 参数说明随「发起新会话」范围变：开着才写 auto:<档>，关着只说 id、不再写 cheaper；项目协调者省略 = auto:normal；说明正文不受影响', async () => {
+  // 12-04：原先系统提示里另拼一句 SESSION_AUTO_LINE，参数说明却写「cheaper model id」，两处说法不一致；现在只写在参数说明里
+  const D = await import('../runtime/dispatch-policy.mjs');
+  const { START_DESC_MAX } = await import('./session-tools.mjs');
+  const modelDesc = (srv) => { const sh = srv.instance._registeredTools.start_session.inputSchema; return (sh.def?.shape || sh.shape).model.description; };
+  const AUTO = /auto:top \/ auto:hard \/ auto:normal \/ auto:light \(hardest \/ hard \/ routine \/ mechanical work; bridge turns it into a concrete model and reasoning effort/;
+  for (const policy of ['ask', 'direct']) {
+    const srv = setup(policy);
+    D._resetPolicyForTests();
+    const off = modelDesc(srv);                                             // 默认 session 范围关
+    assert.doesNotMatch(off, /auto:|cheaper/i);
+    assert.match(off, /full model id[^.]*\. Omit to inherit this session's model\.$/);
+    // 显式传 autoTiers（Claude 分页由 plan.mjs 传，进 warmSig）压过现读的策略
+    const forced = makeSessionsMcp({ getGen: () => gen, ctx, lastUserUuidFor: () => null, autoTiers: true });
+    assert.match(modelDesc(forced), AUTO);
+    // 不传就按这一刻的策略现算，门槛同 autoTarget：总开关 + session 范围
+    D.updatePolicy(ctx, { scope: { session: true } });
+    const on = makeSessionsMcp({ getGen: () => gen, ctx, lastUserUuidFor: () => null });
+    assert.match(modelDesc(on), AUTO);
+    assert.match(modelDesc(on), /Omit to inherit this session's model\.$/);
+    assert.doesNotMatch(modelDesc(makeSessionsMcp({ getGen: () => gen, ctx, lastUserUuidFor: () => null, autoTiers: false })), /auto:/);
+    // 项目协调者：范围开着时不写 model 实际按 auto:normal 开（spawnInner、THREAD_PICK_AUTO 同一说法），结尾不能再写「继承本会话」；
+    // 范围关着时 autoTarget 不换名，协调者照旧继承自己的模型
+    const coordOn = modelDesc(makeSessionsMcp({ getGen: () => gen, ctx, lastUserUuidFor: () => null, project: { policy }, autoTiers: true }));
+    assert.match(coordOn, AUTO);
+    assert.match(coordOn, /\. Omit = auto:normal\.$/);
+    assert.doesNotMatch(coordOn, /inherit/);
+    const coordOff = modelDesc(makeSessionsMcp({ getGen: () => gen, ctx, lastUserUuidFor: () => null, project: { policy }, autoTiers: false }));
+    assert.match(coordOff, /\. Omit to inherit this session's model\.$/);
+    D.updatePolicy(ctx, { enabled: false });
+    assert.doesNotMatch(modelDesc(makeSessionsMcp({ getGen: () => gen, ctx, lastUserUuidFor: () => null })), /auto:/);
+    // 参数说明不占常驻工具说明的 4096 上限：正文两种都一样长
+    assert.equal(on.instance._registeredTools.start_session.description, srv.instance._registeredTools.start_session.description);
+    assert.ok(on.instance._registeredTools.start_session.description.length <= START_DESC_MAX);
+    D._resetPolicyForTests();
+  }
+});
+
 test('start_session 常驻（不藏在 ToolSearch 后面）：先问我 / 直接开始档常驻，「只在我要求时」档照旧延迟加载', () => {
   // 10-21 真模型抽查（sonnet-5-5 / effort low）：工具藏在 ToolSearch 后面时，用户提了无关的大活也不 offer，常驻后照规矩弹卡
   const meta = (srv) => (srv.instance._registeredTools.start_session._meta || {})['anthropic/alwaysLoad'];
@@ -485,4 +541,109 @@ test('project：子会话开到别的项目（cwd / 项目 id 进重放），父
   assert.equal(P.getProposal(ctx, tid).project, proj.id);
   assert.match(text(await call(srv, 'start_session', { proposal_id: tid })), /已在自己的会话里开始/);
   assert.equal(replays.at(-1).family.projectId, proj.id);
+});
+
+test('项目对话：start_session 能给讨论串单独定档位（普通会话没有这个参数）；停下 / 标已解决 / 查 PR 只认自己开的讨论串', async () => {
+  setup('direct');
+  const srv = makeSessionsMcp({ getGen: () => gen, ctx, lastUserUuidFor: () => null, project: { policy: 'direct' } });
+  const keysOf = (x) => { const sh = x.instance._registeredTools.start_session.inputSchema; return Object.keys(sh.def?.shape || sh.shape || {}); };
+  assert.ok(keysOf(srv).includes('effort'));
+  for (const n of ['stop_session', 'mark_resolved', 'pr_status']) assert.ok(srv.instance._registeredTools[n], n);
+  const plain = setup('direct');
+  for (const n of ['stop_session', 'mark_resolved', 'pr_status']) assert.equal(plain.instance._registeredTools[n], undefined, n);
+  assert.ok(!keysOf(plain).includes('effort'));
+  // 定档位：直接开（offer 带完整说明）
+  const srv2 = makeSessionsMcp({ getGen: () => gen, ctx, lastUserUuidFor: () => null, project: { policy: 'direct' } });
+  const r = await call(srv2, 'start_session', { initiation: 'offer', title: '改个错别字', prompt: '修 login.svelte 的错别字', background: BG, effort: 'low', use_worktree: false });
+  assert.match(text(r), /已开出子会话/);
+  assert.equal(replays.at(-1).body.effort, 'low');
+  const kid = replays.at(-1).family.newSessionId;
+  // 乱写的档位不收（按项目设置走）
+  await call(srv2, 'start_session', { initiation: 'offer', title: '再改一个', prompt: 'p', background: BG, effort: 'high; rm -rf', use_worktree: false });
+  assert.notEqual(replays.at(-1).body.effort, 'high; rm -rf');
+  // 提议卡记下档位，点卡开时带上
+  const own = await call(makeSessionsMcp({ getGen: () => gen, ctx, lastUserUuidFor: () => null, project: { policy: 'ask' } }), 'start_session', { initiation: 'own_initiative', title: '顺手补测试', prompt: 'p', background: BG, effort: 'max', use_worktree: false });
+  const tid = text(own).match(/task_[0-9a-f]{8}/)[0];
+  assert.equal(P.getProposal(ctx, tid).effort, 'max');
+  // 停下：在跑的停掉，没在跑的照实说，别人的不认
+  const g = findGenBySession(ctx.key, kid);
+  g.abort = new AbortController();
+  assert.match(text(await call(srv2, 'stop_session', { to: kid })), /已停下/);
+  assert.equal(g.abort.signal.aborted, true);
+  g.done = true;
+  assert.match(text(await call(srv2, 'stop_session', { to: kid })), /没在跑/);
+  assert.equal((await call(srv2, 'stop_session', { to: 'bbbbbbbb-0000-4000-8000-00000000ffff' })).isError, true);
+  // 标已解决 / 重新打开；list_sessions 里看得到
+  assert.match(text(await call(srv2, 'mark_resolved', { to: kid })), /已解决/);
+  const { projectState } = await import('../runtime/project-mode.mjs');
+  assert.equal(projectState(ctx, PARENT).resolved[kid], true);
+  assert.match(text(await call(srv2, 'list_sessions', {})), /已标为已解决/);
+  await call(srv2, 'mark_resolved', { to: kid, resolved: false });
+  assert.equal(projectState(ctx, PARENT).resolved[kid], false);
+  // 查 PR：测试身份没有 gh，照实回「不可用 / 没绑定」，带上讨论串名
+  const pr = JSON.parse(text(await call(srv2, 'pr_status', { to: kid })));
+  assert.equal(pr.thread, '改个错别字');
+  assert.equal(pr.bound, false);
+});
+
+test('auto:<档>（发起新会话范围）：落到的档位没写 → 子会话清掉从父会话抄来的推理强度（本项目 / 别的项目都一样）；项目讨论串同样清档、没写 model 按 auto:normal；只解析不记「最近一次实际落到」', async () => {
+  const { recordChatPrefs } = await import('../runtime/chat-prefs.mjs');
+  const D = await import('../runtime/dispatch-policy.mjs');
+  const R = await import('../runtime/model-ratings.mjs');
+  const { HOST_OWNER } = await import('../runtime/principal.mjs');
+  const CP = await import('../claude-projects.mjs');
+  const srv = setup('ask');
+  D._resetPolicyForTests();
+  recordChatPrefs(ctx, PARENT, { model: 'claude-opus-5-5', effort: 'max' });
+  D.updatePolicy(ctx, { scope: { session: true } });
+  D.notePolicyOwner(HOST_OWNER, ctx);
+  // 先按默认阶梯记一次「最近一次实际落到」（上游代理真换名时就是这么记的）
+  const first = R.resolveAuto('auto:light', HOST_OWNER, { official: true });
+  assert.ok(first && first.kind === 'claude' && first.effort, '默认阶梯的机械档该落到带档位的 Claude 模型');
+  const servedBefore = R.autoServed('auto:light', HOST_OWNER, { official: true });
+  D.saveStrategy(ctx, { id: 's-00000000', overrides: { light: { model: 'haiku', effort: '' } } });
+  const noEffort = (b) => { assert.match(b.model, /^claude-haiku-/); assert.equal(Object.hasOwn(b, 'effort'), false, `不该沿用父会话的 max：${b.effort}`); };
+  // 本项目里开（spawnChildNow）
+  await call(srv, 'start_session', { initiation: 'user_asked', title: '跑格式化', prompt: '把 a.js 格式化一下', background: BG, model: 'auto:light', use_worktree: false });
+  noEffort(replays.at(-1).body);
+  // 开到别的项目（spawnAway）
+  const other = mkdtempSync(path.join(tmpdir(), 'stools-auto-'));
+  const proj = CP.createProject(ctx.claudeProjects, ctx, { path: other });
+  await call(srv, 'start_session', { initiation: 'user_asked', title: '去别处格式化', prompt: 'p', background: BG, model: 'auto:light', project: proj.id });
+  assert.equal(replays.at(-1).family.projectId, proj.id);
+  noEffort(replays.at(-1).body);
+  // 开会话只解析、不覆盖子页上「最近一次实际落到」
+  assert.deepEqual(R.autoServed('auto:light', HOST_OWNER, { official: true }), servedBefore);
+  // 档位写了的照写；没用 auto 的照旧跟父会话
+  D.saveStrategy(ctx, { id: 's-00000000', overrides: { light: { model: 'haiku', effort: 'low' } } });
+  await call(srv, 'start_session', { initiation: 'user_asked', title: '再格式化', prompt: 'p', background: BG, model: 'auto:light', use_worktree: false });
+  assert.equal(replays.at(-1).body.effort, 'low');
+  await call(srv, 'start_session', { initiation: 'user_asked', title: '照常开', prompt: 'p', background: BG, use_worktree: false });
+  assert.equal(replays.at(-1).body.effort, 'max');
+  // 项目讨论串（12-04 起没有定死的讨论串档位）：auto:<档> 没定档位同样清档，不沿用协调者的 low
+  D.saveStrategy(ctx, { id: 's-00000000', overrides: { light: { model: 'haiku', effort: '' } } });
+  const SID = 'aaaaaaaa-0000-4000-8000-0000000000aa';
+  recordChatPrefs(ctx, SID, { model: 'claude-opus-5-5', effort: 'low', shape: 'project' });
+  gen.sessionId = SID;
+  const coord = makeSessionsMcp({ getGen: () => gen, ctx, lastUserUuidFor: () => null, project: { policy: 'direct' } });
+  await call(coord, 'start_session', { initiation: 'user_asked', title: '讨论串', prompt: 'p', background: BG, model: 'auto:light', use_worktree: false });
+  noEffort(replays.at(-1).body);
+  // 前面开的都算还在跑：收掉，别撞同时在跑的上限
+  const settle = () => { for (const r of replays) { const g = r.family && findGenBySession(ctx.key, r.family.newSessionId); if (g) g.done = true; } };
+  settle();
+  // 协调者没写 model：发起新会话范围开着 → 按 auto:normal 落；协调者给的 effort 压过档位
+  D.saveStrategy(ctx, { id: 's-00000000', overrides: { normal: { model: 'sonnet', effort: 'medium' } } });
+  await call(coord, 'start_session', { initiation: 'user_asked', title: '讨论串二', prompt: 'p', background: BG, use_worktree: false });
+  assert.match(replays.at(-1).body.model, /^claude-sonnet-/);
+  assert.equal(replays.at(-1).body.effort, 'medium');
+  settle();
+  await call(coord, 'start_session', { initiation: 'user_asked', title: '讨论串三', prompt: 'p', background: BG, effort: 'xhigh', use_worktree: false });
+  assert.match(replays.at(-1).body.model, /^claude-sonnet-/);
+  assert.equal(replays.at(-1).body.effort, 'xhigh');
+  // 范围关了：没写就跟协调者
+  settle();
+  D.updatePolicy(ctx, { scope: { session: false } });
+  await call(coord, 'start_session', { initiation: 'user_asked', title: '讨论串四', prompt: 'p', background: BG, use_worktree: false });
+  assert.equal(replays.at(-1).body.model, 'claude-opus-5-5');
+  assert.equal(replays.at(-1).body.effort, 'low');
 });

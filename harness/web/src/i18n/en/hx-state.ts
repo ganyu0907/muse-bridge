@@ -71,6 +71,7 @@ export default {
   // ── 时间线提示条 ──
   "上下文已压缩": "Context compacted",
   "Fast mode 被限流，已改用普通速度，{minutes} 分钟内不再尝试": "Fast mode is rate-limited — switched to normal speed; won’t retry fast for {minutes} min",
+  "项目较大，检查点只备份编辑工具改过的文件，命令行做的改动无法回滚": "Large project — checkpoints only back up files changed by the edit tools; changes made by shell commands can’t be rolled back",
   "服务重启打断了这一轮": "A service restart interrupted this turn",
   "已停止": "Stopped",
   "已载入技能": "Skill loaded",
@@ -92,6 +93,8 @@ export default {
   "在审阅面板撤销了文件改动": "Reverted file changes in the review panel",
   "接续自上一个会话（开头是它的摘要）": "Continued from a previous session (starts with its summary)",
   "服务重启后自动接着做": "Resumed automatically after a service restart",
+  "定时任务「{name}」到点自动运行 · 无人值守": "Scheduled task “{name}” ran on schedule · Unattended",
+  "定时任务到点自动运行 · 无人值守": "Scheduled task ran on schedule · Unattended",
   "连着几次被重启切断，没有再自动续跑——说「继续」接着做": "Interrupted by several restarts in a row, so it didn’t resume automatically. Say “continue” to pick up where it left off.",
   "问题 {n}": "Question {n}",
   // 历史里没拿到结果的工具行摘要（数据保持中文供 tasks.ts 判「已停止」，显示处经 tr() 查这里）
@@ -169,4 +172,14 @@ export default {
   "改写之后又发过消息了，撤销不了（可以用检查点回滚）": "Messages were sent after the edit, so it can’t be undone. Rewind with a checkpoint instead.",
   "撤销失败：{reason}": "Couldn’t undo: {reason}",
   "已撤销改写": "Edit undone",
+  // ── lib/task-notice.ts：后台任务通知（server/job-notify.ts）──
+  "后台任务跑完了：{list}": "Background task finished: {list}",
+  "定时唤醒：{reason}": "Scheduled wakeup: {reason}",
+  "定时唤醒（晚了一会儿）：{reason}": "Scheduled wakeup (fired late): {reason}",
+  "定时唤醒": "Scheduled wakeup",
+  "定时唤醒（晚了一会儿）": "Scheduled wakeup (fired late)",
+  "后台任务输出了在盯的内容：{list}": "Background task printed a watched line: {list}",
+  "后台任务通知": "Background task notice",
+  "后台子 agent 跑完了：{label}": "Background sub-agent finished: {label}",
+  "后台子 agent 没跑完：{label}": "Background sub-agent did not finish: {label}",
 };

@@ -152,16 +152,18 @@ export function formatPlaybook(app) {
 }
 
 /**
- * 文字提到：在一段文字（用户本轮消息）里扫出【已有经验】的 app —— 按各条目 names 里的名字（中文名/包名，
- * 长度≥2 防误命中）做子串匹配，命中就把该 app 的完整经验拼进去。注入本轮 systemPrompt，让 Claude 在
- * 用户【嘴上提到】某个 app（还没读屏/没开）时就带着经验上手。无匹配返回 ''。
+ * 文字提到：在一段文字（用户这条消息的原话）里扫出【已有经验】的 app —— 按各条目 names 里的名字（中文名/包名，
+ * 长度≥2 防误命中）做子串匹配，命中就带上该 app 的完整经验。由 UserPromptSubmit 钩子作为这条消息的附加上下文交给
+ * Claude（agents/claude/hooks.mjs；12-04 前拼在 systemPrompt 里，按消息变、害停放的 CLI 冷起），让它在
+ * 用户【嘴上提到】某个 app（还没读屏/没开）时就带着经验上手。
+ * playbookMentions 返回 [{ title, body }]（钩子按 app 去重要用），无匹配返回 []；playbookForMention 拼成一段文字，无匹配返回 ''。
  */
-export function playbookForMention(text) {
+export function playbookMentions(text) {
   const t = String(text || '');
-  if (!t.trim()) return '';
+  if (!t.trim()) return [];
   const apps = (load().apps) || {};
   const seen = new Set();
-  const blocks = [];
+  const out = [];
   for (const rec of Object.values(apps)) {
     const names = (rec.names || []).map((n) => String(n).trim()).filter((n) => n.length >= 2);
     const hitName = names.find((n) => t.includes(n));
@@ -170,11 +172,21 @@ export function playbookForMention(text) {
     if (seen.has(title)) continue;
     seen.add(title);
     const body = formatPlaybook(hitName);
-    if (body) blocks.push('· 【' + title + '】\n' + body);
+    if (body) out.push({ title, body });
   }
-  if (!blocks.length) return '';
-  return '\n\n【本轮用户提到、以前记过经验的 app（参考；坐标可能随机型/布局失效，以当前画面为准，失效就 phone_learn 更新）】\n'
-    + blocks.join('\n');
+  return out;
+}
+
+// 标题写明是「发这条消息时的快照」：钩子的附加上下文会作为附件永久留在转录里（冷起 resume 也还在），
+// phone_learn 改过之后历史里的旧版不会被替换——以 open_app / phone_recall 现带回的为准。
+export function formatMentions(blocks) {
+  if (!blocks || !blocks.length) return '';
+  return '\n\n【这条消息提到、以前记过经验的 app（发这条消息时的快照，仅供参考；以 open_app / phone_recall 带回的最新版与当前画面为准，坐标可能随机型/布局失效，失效就 phone_learn 更新）】\n'
+    + blocks.map((b) => '· 【' + b.title + '】\n' + b.body).join('\n');
+}
+
+export function playbookForMention(text) {
+  return formatMentions(playbookMentions(text));
 }
 
 /**
@@ -186,17 +198,14 @@ export function playbookSummary() {
   const apps = (load().apps) || {};
   const recs = Object.values(apps);
   if (!recs.length) return '';
-  const lines = [];
+  // 11-26 系统提示精简：只列 app 名与会的任务名，不再带 traits——traits 与步骤在 open_app / phone_recall 时完整带回，
+  // 真在 app 里干活的多是 phone-operator 子 agent，主对话只需知道「这些有经验」。
+  const items = [];
   for (const rec of recs) {
     const name = (rec.names && rec.names[0]) || '?';
-    const traits = (rec.traits || []).filter(Boolean).join('；');
     const taskNames = Object.values(rec.tasks || {}).map((t) => t.task).filter(Boolean);
-    let line = '· ' + name;
-    if (traits) line += '：' + traits;
-    if (taskNames.length) line += '　已会：' + taskNames.join('、');
-    lines.push(line);
+    items.push(taskNames.length ? `${name}（${taskNames.join('、')}）` : name);
   }
-  return '\n\n【手机操控经验库里记过的 app】\n'
-    + lines.join('\n')
-    + '\n打开这些 app 时会自动带回详细做法（参考，以当前画面为准）；委派 phone-operator 时不用转述。';
+  return '\n【手机经验库】记过的 app：' + items.join('；')
+    + '。打开它们时会自动带回特性与做法（以当前画面为准），委派 phone-operator 时不用转述。';
 }

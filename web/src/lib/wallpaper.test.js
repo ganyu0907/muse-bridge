@@ -1,6 +1,6 @@
-// 壁纸数据层（wallpaper.svelte.js）与私有 overlay 壁纸（清单 data.wallpapers）的合并、默认、回退。
-// 做法同 devices.state.test.js：用 svelte 编译器把真的 wallpaper.svelte.js 和 overlay.svelte.js 编成客户端模块，
-// 其余依赖换成桩。每个场景写进一个新的临时目录再 import（模块顶层读 localStorage / window.__OVERLAY__，要新实例）。
+// 壁纸数据层（wallpaper.svelte.js）：内置壁纸（多洛米蒂为原版资源）、默认、下架壁纸 / 上传壁纸的回退。
+// 做法同 devices.state.test.js：用 svelte 编译器把真的 wallpaper.svelte.js 编成客户端模块，其余依赖换成桩；
+// 原版图片的 import（vite 给出地址）换成固定地址。每个场景写进一个新的临时目录再 import（模块顶层读 localStorage，要新实例）。
 // 跑法（web 目录）：node --test src/lib/wallpaper.test.js
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -24,65 +24,45 @@ const fixImports = (code) => code.replace(/from\s+['"](svelte(?:\/[\w/-]+)?)['"]
 const { compileModule } = await import(pathToFileURL(join(svelteRoot, 'src', 'compiler', 'index.js')).href);
 const compile = (file) => fixImports(compileModule(readFileSync(join(here, file), 'utf8'), { filename: file, generate: 'client' }).js.code)
   .replace(/import\.meta\.env\.BASE_URL/g, "'/app/'");
-const MODS = { 'wallpaper.svelte.js': compile('wallpaper.svelte.js'), 'overlay.svelte.js': compile('overlay.svelte.js') };
+// vite 把 import 进来的图片换成产物里带哈希的地址；这里换成固定地址
+const IMG = { 'wallpapers/dolomites.jpg': '/app/assets/dolomites-H1.jpg', 'wallpapers/depth/dolomites.png': '/app/assets/dolomites-H2.png',
+  'wallpapers/moonbridge-light.jpg': '/app/assets/moon-L.jpg', 'wallpapers/moonbridge-dark.jpg': '/app/assets/moon-D.jpg',
+  'wallpapers/moondust-light.jpg': '/app/assets/dust-L.jpg', 'wallpapers/moondust-dark.jpg': '/app/assets/dust-D.jpg',
+  'wallpapers/xiandu-light.jpg': '/app/assets/xiandu-L.jpg', 'wallpapers/xiandu-dark.jpg': '/app/assets/xiandu-D.jpg' };
+const stubImages = (code) => code.replace(/import\s+(\w+)\s+from\s+['"]\.\.\/visuals\/([^'"]+)['"];?/g, (m, name, rel) => {
+  if (!IMG[rel]) throw new Error('测试没给这张原版图片配地址：' + rel);
+  return `const ${name} = ${JSON.stringify(IMG[rel])};`;
+});
+const MODS = { 'wallpaper.svelte.js': stubImages(compile('wallpaper.svelte.js')) };
 
 const STUBS = {
-  'state.svelte.js': `export const ui = { glassMode: 'B' }; export function setHomeModeGuard() {}`,
+  'state.svelte.js': `export const ui = { glassMode: 'B' };`,
   'api.js': `export const api = {
     wallpaperList: (...a) => globalThis.__wp.list(...a),
     wallpaperDelete: async () => ({ ok: true }),
   };`,
   'preview.svelte.js': `export const cloudFileUrl = (f) => '/api/file?path=' + encodeURIComponent(f);`,
-  'i18n.js': `export const t = (s) => s; export const isEn = () => !!globalThis.__wp.en;`,
-  'liquidGlass.js': `export const IS_IOS = false;`,
-  'server.js': `export const getServerBase = () => globalThis.__wp.serverBase || '';
-    export const isOffline = () => !!globalThis.__wp.offline;
-    export const onServerBaseChange = () => () => {};
-    export const onServerRecovered = () => () => {};`,
+  'i18n.js': `export const t = (s) => s; export const isEn = () => false;`,
 };
 
 const LS = 'bridge-wallpaper';
-const VER = 'abc123';
-const DOLO = { id: 'dolomites', name: '多洛米蒂', name_en: 'Dolomites', src: 'wallpapers/dolomites.jpg', depth: 'wallpapers/depth/dolomites.png', sys: 'light', default: true };
-const manifest = (wallpapers = [DOLO], extraFiles = []) => ({
-  v: 1, name: 'bridge-private', base: '/app/_ov/', ver: VER, css: [], vars: {}, modules: {},
-  files: ['overlay.json', 'wallpapers/dolomites.jpg', 'wallpapers/depth/dolomites.png', ...extraFiles],
-  data: { wallpapers, marks: { strips: {} } },
-});
-const OV_IMG = `/app/_ov/wallpapers/dolomites.jpg?v=${VER}`;
-const OV_DEPTH = `/app/_ov/wallpapers/depth/dolomites.png?v=${VER}`;
+const OV_IMG = IMG['wallpapers/dolomites.jpg'];
+const OV_DEPTH = IMG['wallpapers/depth/dolomites.png'];
 
 const flush = () => new Promise((r) => setTimeout(r, 30));
 const sel = (o) => JSON.stringify(o);
-const jsonRes = (obj) => ({ ok: true, status: 200, headers: { get: () => 'application/json; charset=utf-8' }, json: async () => obj });
-const blobRes = (type = 'image/jpeg') => ({ ok: true, status: 200, headers: { get: () => type }, blob: async () => new Blob(['x'], { type }) });
-const notFound = () => ({ ok: false, status: 404, headers: { get: () => 'text/plain' } });
 
 function memStore(init) {
   const m = new Map(Object.entries(init));
   return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => { m.set(k, String(v)); }, removeItem: (k) => { m.delete(k); }, map: m };
 }
 
-// 假 Image：src 一设就异步回 onload / onerror（fail(url) 为真 = 加载失败）
-function fakeImage(fail) {
-  return class {
-    set src(u) { this._src = u; setTimeout(() => (fail(u) ? this.onerror?.() : this.onload?.()), 1); }
-    get src() { return this._src; }
-  };
-}
-
 let seq = 0;
-/**
- * 起一个新实例。overlay：undefined = 页面没注入（去取 /app/_ov/manifest.json，走 fetch）；null = 公开版；对象 = 注入的清单。
- */
-async function boot({ storage = {}, overlay, offline = false, serverBase = '', en = false, list, fetch, Image } = {}) {
+async function boot({ storage = {}, list } = {}) {
   const store = memStore(storage);
   globalThis.localStorage = store;
   globalThis.window = { addEventListener() {}, removeEventListener() {} };
-  if (overlay !== undefined) globalThis.window.__OVERLAY__ = overlay;
-  globalThis.__wp = { list: list || (async () => ({ items: [] })), en, offline, serverBase };
-  globalThis.fetch = fetch || (async () => { throw new Error('offline'); });
-  if (Image) globalThis.Image = Image; else delete globalThis.Image;
+  globalThis.__wp = { list: list || (async () => ({ items: [] })) };
   const dir = mkdtempSync(join(tmpdir(), `wallpaper-test-${++seq}-`));
   writeFileSync(join(dir, 'package.json'), '{"type":"module"}');
   for (const [f, src] of Object.entries({ ...STUBS, ...MODS })) writeFileSync(join(dir, f), src);
@@ -90,212 +70,123 @@ async function boot({ storage = {}, overlay, offline = false, serverBase = '', e
   return { m, store, saved: () => JSON.parse(store.getItem(LS) || 'null') };
 }
 
-test('没有 overlay（公开版）：层峦为明亮默认，列表只有内置；已存的 dolomites 显示层峦但不改写本机', async () => {
-  const a = await boot({ overlay: null });
-  assert.equal(a.m.wp.light, 'ridges');
-  assert.equal(a.m.wp.dark, 'flux');
-  assert.deepEqual([...a.m.LIGHT_IDS], ['ridges']);
+test('内置：默认两个主题都是月尘（明暗通用）；多洛米蒂、流光地址与深度图都是原版资源', async () => {
+  const a = await boot();
+  assert.equal(a.m.wp.light, 'moondust');
+  assert.equal(a.m.wp.dark, 'moondust');
+  assert.equal(a.m.wpDualActive(), true);
+  assert.deepEqual([...a.m.LIGHT_IDS], ['dolomites']);
   assert.deepEqual([...a.m.DARK_IDS], ['flux']);
-  assert.deepEqual([...a.m.SPATIAL_IDS], ['ridges']);
-  assert.equal(a.m.wpDef('ridges').url, '/app/assets/wallpapers/ridges.jpg');
-  assert.equal(a.m.wpDepthUrl('ridges'), '/app/assets/wallpapers/depth/ridges.png');
-  assert.equal(a.m.wpHasDepth('dolomites'), false);
-
-  const b = await boot({ overlay: null, storage: { [LS]: sel({ light: 'dolomites', dark: 'flux' }) } });
-  assert.equal(b.m.wp.light, 'ridges');
-  await flush();
-  assert.equal(b.m.wp.light, 'ridges');
-  assert.equal(b.m.wp.ready, true);
-  assert.equal(b.saved().light, 'dolomites');
-  // 选另一个槽时也不把显示用的层峦写回去
-  b.m.setWp('dark', 'flux');
-  assert.equal(b.saved().light, 'dolomites');
-});
-
-test('有 overlay：多洛米蒂并进列表（排在层峦前）、成为明亮默认，带深度图；地址走 overlay', async () => {
-  const a = await boot({ overlay: manifest() });
-  assert.equal(a.m.wp.light, 'dolomites');                     // 首帧就是，不等任何异步
-  assert.deepEqual([...a.m.LIGHT_IDS], ['dolomites', 'ridges']);
-  assert.deepEqual([...a.m.DARK_IDS], ['flux']);
-  assert.deepEqual([...a.m.SPATIAL_IDS], ['dolomites', 'ridges']);
+  assert.deepEqual([...a.m.SPATIAL_IDS], ['dolomites']);
   const d = a.m.wpDef('dolomites');
   assert.equal(d.name, '多洛米蒂');
   assert.equal(d.url, OV_IMG);
-  assert.equal(d.dyn, undefined);
   assert.equal(a.m.wpHasDepth('dolomites'), true);
   assert.equal(a.m.wpDepthUrl('dolomites'), OV_DEPTH);
-  assert.equal(a.m.wpHasDepth('ridges'), true);
-  assert.equal(a.m.wpDepthUrl('ridges'), '/app/assets/wallpapers/depth/ridges.png');
-  assert.equal(a.saved(), null);                                // 默认不落盘
-  await flush();
-  assert.equal(a.m.wp.light, 'dolomites');
-
-  const en = await boot({ overlay: manifest(), en: true });
-  assert.equal(en.m.wpDef('dolomites').name, 'Dolomites');
+  assert.equal(a.m.wpHasDepth('flux'), false);
+  assert.equal(a.m.wpDef('flux').dyn, true);
+  assert.equal(a.m.wpDef('nope').dyn, true, '不认识的 id 兜底成流光');
 });
 
-test('有 overlay：已存 dolomites → 多洛米蒂；已存 ridges → 仍是层峦，多洛米蒂照样可选', async () => {
-  const a = await boot({ overlay: manifest(), storage: { [LS]: sel({ light: 'dolomites', dark: 'flux' }) } });
+test('明暗通用（月桥）：一选占两个槽；之后单独换一个槽，另一个槽照旧留着它；底色与缩略图按主题取', async () => {
+  const a = await boot();
+  assert.deepEqual([...a.m.DUAL_IDS], ['moonbridge', 'xiandu', 'moondust']);
+  assert.equal(a.m.wpIsDual('moonbridge'), true);
+  assert.equal(a.m.wpIsDual('flux'), false);
+  assert.equal(a.m.wpDualSlots('moonbridge'), '');
+  a.m.setWp('dark', 'moonbridge');
+  assert.equal(a.m.wp.light, 'moonbridge');
+  assert.equal(a.m.wp.dark, 'moonbridge');
+  assert.deepEqual(a.saved(), { light: 'moonbridge', dark: 'moonbridge' });
+  assert.equal(a.m.wpDualActive(), true);
+  assert.equal(a.m.wpDualSlots('moonbridge'), 'both');
+  const l = a.m.wpDef('moonbridge', 'light'), d = a.m.wpDef('moonbridge', 'dark');
+  assert.equal(l.dyn, true);
+  assert.equal(l.page, d.page, '两个主题是同一个页面，主页换明暗时这个 iframe 不重载');
+  assert.match(l.page, /^wallpaper\/moonbridge\.html/);
+  assert.equal(l.thumb, '/app/assets/moon-L.jpg');
+  assert.equal(d.thumb, '/app/assets/moon-D.jpg');
+  assert.notEqual(l.css, d.css);
+  assert.equal(typeof d.css, 'string');
+  assert.match(a.m.wpDef('flux').page, /^wallpaper\/drift\.html/);
+  // 明亮单独换回多洛米蒂：深色照旧是月桥，不再算「两个槽同一张」
+  a.m.setWp('light', 'dolomites');
   assert.equal(a.m.wp.light, 'dolomites');
-
-  const b = await boot({ overlay: manifest(), storage: { [LS]: sel({ light: 'ridges', dark: 'flux' }) } });
-  assert.equal(b.m.wp.light, 'ridges');
-  await flush();
-  assert.equal(b.m.wp.light, 'ridges');
-  assert.ok(b.m.LIGHT_IDS.includes('dolomites'));
-  b.m.setWp('light', 'dolomites');
-  assert.equal(b.m.wp.light, 'dolomites');
-  assert.equal(b.saved().light, 'dolomites');
-  b.m.setWp('light', 'ridges');
-  assert.equal(b.saved().light, 'ridges');
+  assert.equal(a.m.wp.dark, 'moonbridge');
+  assert.equal(a.m.wpDualActive(), false);
+  assert.equal(a.m.wpDualSlots('moonbridge'), 'dark');
 });
 
-test('已存上传壁纸 up-*：清单里有就一直是它；清单里没有 → 显示默认（overlay 的），本机仍记着 up-*；删掉选中的 → 回到默认', async () => {
-  const item = { id: 'up-7', name: 'mine', sys: 'light', file: '壁纸/a.jpg' };
-  const a = await boot({ overlay: manifest(), storage: { [LS]: sel({ light: 'up-7', dark: 'flux' }) }, list: async () => ({ items: [item] }) });
-  assert.equal(a.m.wp.light, 'up-7');                           // 清单还没回来：先按可用算
-  await flush();
-  assert.equal(a.m.wp.light, 'up-7');
-  assert.equal(a.m.wpDef('up-7').url, '/api/file?path=' + encodeURIComponent('壁纸/a.jpg'));
-  await a.m.deleteUpload('up-7');
-  assert.equal(a.m.wp.light, 'dolomites');
-  assert.equal(a.saved().light, null);
-
-  const later = (v) => () => new Promise((r) => setTimeout(() => r(v), 5));   // 像真的网络请求一样晚一点回来
-  const b = await boot({ overlay: manifest(), storage: { [LS]: sel({ light: 'up-7', dark: 'flux' }) }, list: later({ items: [] }) });
-  assert.equal(b.m.wp.light, 'up-7');
-  await flush();
-  assert.equal(b.m.wp.light, 'dolomites');
-  assert.equal(b.saved().light, 'up-7');
-
-  const c = await boot({ overlay: null, storage: { [LS]: sel({ light: 'up-7', dark: 'flux' }) } });
-  await flush();
-  assert.equal(c.m.wp.light, 'ridges');
+test('明暗通用不止一张（月桥、月尘）：换另一张是两个槽一起换；各有各的页面与缩略图', async () => {
+  const a = await boot({ storage: { [LS]: sel({ light: 'moonbridge', dark: 'moonbridge' }) } });
+  assert.equal(a.m.wpIsDual('moondust'), true);
+  assert.equal(a.m.wpDualSlots('moondust'), '');
+  a.m.setWp('light', 'moondust');
+  assert.deepEqual(a.saved(), { light: 'moondust', dark: 'moondust' });
+  assert.equal(a.m.wpDualActive(), true);
+  assert.equal(a.m.wpDualSlots('moondust'), 'both');
+  assert.equal(a.m.wpDualSlots('moonbridge'), '');
+  const l = a.m.wpDef('moondust', 'light'), d = a.m.wpDef('moondust', 'dark');
+  assert.match(l.page, /^wallpaper\/moondust\.html/);
+  assert.equal(l.page, d.page);
+  assert.equal(l.thumb, '/app/assets/dust-L.jpg');
+  assert.equal(d.thumb, '/app/assets/dust-D.jpg');
+  assert.notEqual(l.css, d.css);
+  assert.equal(a.m.wpHasDepth('moondust'), true, '它也是本身三维的：舞台上有空间壁纸开关');
+  assert.equal(a.m.spatialActive('dark', 'moondust'), true);
+  // 深色单独换成流光：明亮照旧是月尘
+  a.m.setWp('dark', 'flux');
+  assert.equal(a.m.wp.light, 'moondust');
+  assert.equal(a.m.wpDualActive(), false);
+  assert.equal(a.m.wpDualSlots('moondust'), 'light');
 });
 
-test('overlay 晚到：之前显示层峦、不写回本机；清单到了换成多洛米蒂；到了却没有 overlay → 仍是层峦', async () => {
-  let arrive;
-  const fetch = (u) => {
-    assert.equal(u, '/app/_ov/manifest.json');
-    return new Promise((r) => { arrive = r; });
-  };
-  const a = await boot({ storage: { [LS]: sel({ light: 'dolomites', dark: 'flux' }) }, fetch });
-  assert.equal(a.m.wp.light, 'ridges');
-  assert.deepEqual([...a.m.LIGHT_IDS], ['ridges']);
-  await flush();                                                // 上传清单先回来了，overlay 还没到
+test('空间效果：带深度图的静态壁纸默认关；本身三维的月桥没拨过开关时默认开，拨过就照拨的算', async () => {
+  const a = await boot();
+  assert.equal(a.m.wpHasDepth('moonbridge'), true, '舞台上给它显示空间壁纸开关');
+  assert.equal(a.m.wpDepthUrl('moonbridge'), null, '它没有深度图');
+  assert.equal(a.m.spatialActive('light', 'dolomites'), false);
+  assert.equal(a.m.spatialActive('light', 'moonbridge'), true);
+  a.m.setSpatialOn('light', false);
+  assert.equal(a.m.spatialActive('light', 'moonbridge'), false);
+  assert.equal(a.m.spatialActive('dark', 'moonbridge'), true, '两个主题各存各的');
+  a.m.setSpatialOn('light', true);
+  assert.equal(a.m.spatialActive('light', 'dolomites'), true);
+  // 旧存档（没有 set 字段、on 为 false）：当作没拨过
+  const b = await boot({ storage: { 'bridge-spatial': JSON.stringify({ light: { on: false, amp: 0.3 }, dark: { on: true, amp: 0.8 } }) } });
+  assert.equal(b.m.spatialActive('light', 'moonbridge'), true);
+  assert.equal(b.m.spatialActive('light', 'dolomites'), false);
+  assert.equal(b.m.spatialActive('dark', 'dolomites'), true);
+  assert.equal(b.m.spatial.light.amp, 0.3);
+});
+
+test('已下架的层峦（ridges）：显示默认的月尘，不改写本机；重新选了才写', async () => {
+  const a = await boot({ storage: { [LS]: sel({ light: 'ridges', dark: 'flux' }) } });
+  assert.equal(a.m.wp.light, 'moondust');
+  await flush();
+  assert.equal(a.m.wp.light, 'moondust');
+  assert.equal(a.saved().light, 'ridges');
+  a.m.setWp('light', 'dolomites');
+  assert.equal(a.saved().light, 'dolomites');
+  assert.equal(a.m.wp.light, 'dolomites');
+});
+
+test('上传壁纸：清单拉到之前先按选的算，拉到了没有它 → 默认（pref 不动）', async () => {
+  const up = { id: 'up-1', name: '我的', sys: 'light', hasDepth: true, file: '壁纸/a.jpg', depthFile: '壁纸/a-depth.png' };
+  const a = await boot({ storage: { [LS]: sel({ light: 'up-1', dark: 'flux' }) }, list: async () => ({ items: [up] }) });
+  assert.equal(a.m.wp.light, 'up-1');
+  await flush();
   assert.equal(a.m.wp.ready, true);
-  assert.equal(a.m.wp.light, 'ridges');
-  a.m.setWp('dark', 'flux');                                    // 动另一个槽也不把 ridges 写回 light
-  assert.equal(a.saved().light, 'dolomites');
-  arrive(jsonRes(manifest()));
-  await flush();
-  assert.equal(a.m.wp.light, 'dolomites');
-  assert.deepEqual([...a.m.LIGHT_IDS], ['dolomites', 'ridges']);
-  assert.deepEqual([...a.m.SPATIAL_IDS], ['dolomites', 'ridges']);
-  assert.equal(a.m.wpDef('dolomites').url, OV_IMG);
+  assert.equal(a.m.wp.light, 'up-1');
+  assert.equal(a.m.wpDef('up-1').url, '/api/file?path=' + encodeURIComponent('壁纸/a.jpg'));
+  assert.equal(a.m.wpHasDepth('up-1'), true);
+  await a.m.deleteUpload('up-1');
+  assert.equal(a.m.wp.light, 'moondust');
+  assert.equal(a.saved().light, null, '删掉正在用的上传壁纸 → 选择清空');
 
-  // 没选过：先层峦，清单到了换成 overlay 的默认
-  let arrive2;
-  const b = await boot({ fetch: () => new Promise((r) => { arrive2 = r; }) });
-  assert.equal(b.m.wp.light, 'ridges');
-  arrive2(jsonRes(manifest()));
+  // 实例共用 globalThis.localStorage，b 起来之后 a 再写就写到 b 的存储里了：a 的断言放在前面
+  const b = await boot({ storage: { [LS]: sel({ light: 'up-gone', dark: 'flux' }) } });
   await flush();
-  assert.equal(b.m.wp.light, 'dolomites');
-  assert.equal(b.saved(), null);
-
-  // 取到的是 null（服务器没配 overlay）
-  let arrive3;
-  const c = await boot({ storage: { [LS]: sel({ light: 'dolomites', dark: 'flux' }) }, fetch: () => new Promise((r) => { arrive3 = r; }) });
-  arrive3(jsonRes(null));
-  await flush();
-  assert.equal(c.m.wp.light, 'ridges');
-  assert.equal(c.saved().light, 'dolomites');
-});
-
-test('离线壳远端只读模式：overlay 图先取成同源 blob: 地址再用（纹理不跨源）；取不到就当没有', async () => {
-  const origin = 'https://srv.example';
-  const calls = [];
-  const fetch = async (u, opt) => {
-    calls.push([u, opt]);
-    await new Promise((r) => setTimeout(r, 5));                  // 像真的网络请求一样晚一点回来
-    if (u === origin + '/app/_ov/manifest.json') return jsonRes(manifest());
-    if (u.startsWith(origin + '/app/_ov/wallpapers/')) return blobRes(u.includes('.png') ? 'image/png' : 'image/jpeg');
-    return notFound();
-  };
-  const storage = { [LS]: sel({ light: 'dolomites', dark: 'flux' }), 'bridge.ov.remote': JSON.stringify({ origin, m: manifest() }) };
-  const a = await boot({ offline: true, serverBase: origin, storage, fetch });
-  assert.equal(a.m.wp.light, 'ridges');                         // blob 还没取回来
-  await flush();
-  assert.equal(a.m.wp.light, 'dolomites');
-  assert.match(a.m.wpDef('dolomites').url, /^blob:/);
-  assert.match(a.m.wpDepthUrl('dolomites'), /^blob:/);
-  const img = calls.find(([u]) => u === origin + OV_IMG);
-  assert.ok(img, '按 overlay 地址取原图');
-  assert.equal(img[1].mode, 'cors');
-  assert.equal(img[1].credentials, 'omit');
-  assert.ok(calls.some(([u]) => u === origin + OV_DEPTH));
-  assert.equal(a.saved().light, 'dolomites');
-
-  // 图取不到（404）：多洛米蒂不出现，仍是层峦
-  const b = await boot({ offline: true, serverBase: origin, storage, fetch: async (u) => (u.endsWith('manifest.json') ? jsonRes(manifest()) : notFound()) });
-  await flush();
-  assert.equal(b.m.wp.light, 'ridges');
-  assert.deepEqual([...b.m.LIGHT_IDS], ['ridges']);
-
-  // 深度图取不到：原图照用，只是没有空间壁纸
-  const c = await boot({ offline: true, serverBase: origin, storage, fetch: async (u) => (u.endsWith('manifest.json') ? jsonRes(manifest()) : u.includes('/depth/') ? notFound() : blobRes()) });
-  await flush();
-  assert.equal(c.m.wp.light, 'dolomites');
-  assert.equal(c.m.wpHasDepth('dolomites'), false);
-  assert.deepEqual([...c.m.SPATIAL_IDS], ['ridges']);
-});
-
-test('同源 overlay 图加载失败（如 apk 里漏打了文件）：回退默认、不写回本机；只坏深度图则只关空间壁纸', async () => {
-  const a = await boot({ overlay: manifest(), storage: { [LS]: sel({ light: 'dolomites', dark: 'flux' }) }, Image: fakeImage((u) => u.includes('/_ov/')) });
-  assert.equal(a.m.wp.light, 'dolomites');                      // 乐观先用
-  await flush();
-  assert.equal(a.m.wp.light, 'ridges');
-  assert.deepEqual([...a.m.LIGHT_IDS], ['ridges']);
-  assert.equal(a.saved().light, 'dolomites');
-
-  // 没用上的不探（网页上不白下大图）；选上了才探
-  const seen = [];
-  const c = await boot({ overlay: manifest(), storage: { [LS]: sel({ light: 'ridges', dark: 'flux' }) }, Image: fakeImage((u) => { seen.push(u); return false; }) });
-  await flush();
-  assert.deepEqual(seen, []);
-  c.m.setWp('light', 'dolomites');
-  assert.equal(c.m.wp.light, 'dolomites');
-  await flush();
-  assert.deepEqual(seen, [OV_IMG, OV_DEPTH]);
-  assert.equal(c.m.wp.light, 'dolomites');
-
-  const b = await boot({ overlay: manifest(), Image: fakeImage((u) => u.includes('/depth/')) });
-  await flush();
-  assert.equal(b.m.wp.light, 'dolomites');
-  assert.equal(b.m.wpHasDepth('dolomites'), false);
-  assert.equal(b.m.wpDepthUrl('dolomites'), null);
-  assert.deepEqual([...b.m.SPATIAL_IDS], ['ridges']);
-});
-
-test('清单校验：撞内置 id、up- 前缀、文件不在清单、重复的条目都忽略；深色 overlay 壁纸进深色列表并可当默认', async () => {
-  const night = { id: 'night', name: '夜', src: 'wallpapers/night.jpg', sys: 'dark', default: true };
-  const bad = [
-    { id: 'ridges', name: 'x', src: 'wallpapers/dolomites.jpg' },
-    { id: 'up-1', name: 'x', src: 'wallpapers/dolomites.jpg' },
-    { id: 'ghost', name: 'x', src: 'wallpapers/missing.jpg' },
-    { id: '../evil', name: 'x', src: 'wallpapers/dolomites.jpg' },
-    'junk',
-  ];
-  const a = await boot({ overlay: manifest([...bad, DOLO, { ...DOLO, name: 'dup' }, night], ['wallpapers/night.jpg']) });
-  assert.deepEqual([...a.m.LIGHT_IDS], ['dolomites', 'ridges']);
-  assert.deepEqual([...a.m.DARK_IDS], ['night', 'flux']);
-  assert.equal(a.m.wpDef('dolomites').name, '多洛米蒂');
-  assert.equal(a.m.wpDef('ridges').url, '/app/assets/wallpapers/ridges.jpg');
-  assert.equal(a.m.wp.dark, 'night');
-  assert.equal(a.m.wpHasDepth('night'), false);
-
-  // 不标 default：只是可选，默认仍是层峦
-  const b = await boot({ overlay: manifest([{ ...DOLO, default: false }]) });
-  assert.equal(b.m.wp.light, 'ridges');
-  assert.ok(b.m.LIGHT_IDS.includes('dolomites'));
+  assert.equal(b.m.wp.light, 'moondust');
+  assert.equal(b.saved().light, 'up-gone');
 });

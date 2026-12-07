@@ -12,6 +12,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { sseWrite } from './sse.mjs';
+import { bufferTaskProgress } from './gen-fold.mjs';
 
 // ---- gens: in-flight generations PER caller (admin or each user) ----
 // Keyed so concurrent callers don't supersede each other. Key is 'admin' for the
@@ -191,10 +192,13 @@ export const genWrite = sseWrite;
 // 缓冲端合并：相邻的 text/thinking 增量在 events 里合成 ≤4KB 块——一轮长回答的缓冲
 // 从数万个单 token 事件降到几十个块，/api/attach 重放时手机不再逐帧解析几万条 SSE，
 // 内存占用也同步缩小。直播订阅者不受影响（仍实时收到原始增量）。
+// task_progress 另有一道折叠（每条都是整个工作流的快照，同一任务只留最新合成的一条），见 gen-fold.mjs。
 const MERGEABLE = new Set(['text', 'thinking', 'commentary', 'reasoning']);
 export function genEmit(gen, obj) {
   const last = gen.events[gen.events.length - 1];
-  if (obj && MERGEABLE.has(obj.type) && last && last.type === obj.type &&
+  if (bufferTaskProgress(gen, obj)) {
+    // 已折进缓冲；直播照发原始事件
+  } else if (obj && MERGEABLE.has(obj.type) && last && last.type === obj.type &&
       (last.itemId || null) === (obj.itemId || null) &&
       (last.summaryIndex ?? null) === (obj.summaryIndex ?? null) &&
       typeof last.text === 'string' && last.text.length < 4096) {
@@ -260,13 +264,23 @@ export function markRoutineSession(id) {
 }
 
 // 插件代为发起的会话（ctx.chat，见 plugins/chat.mjs）：id → { plugin, label }，会话列表据此标来源。
+// 插件应用页面开的会话（plugins/page-chat.mjs）多带 app（应用 id）与 owner（使用者的 ownerKey）：
+// 页面只能续聊 / 订阅「本插件为这个人开的」会话，归属就认这两个字段。ctx.chat 开的会话没有 app / owner。
 let _pluginSessionsPath = '';
 export const pluginSessions = new Map();
 export function markPluginSession(id, info) {
   if (!id) return;
+  // 先按存的样子归一（标签截 60 字）再比：拿原样的长标签去比截过的旧值永远不等，重复标就会白写一遍文件、刷新 at（会话排序跟着跳）
+  const plugin = String(info.plugin || '');
+  const label = String(info.label || '').slice(0, 60);
+  const app = info.app ? String(info.app) : null;
+  const owner = info.owner ? String(info.owner) : null;
   const prev = pluginSessions.get(id);
-  if (prev && prev.plugin === info.plugin && prev.label === info.label) return;
-  pluginSessions.set(id, { plugin: String(info.plugin || ''), label: String(info.label || '').slice(0, 60) });
+  if (prev && prev.plugin === plugin && prev.label === label && (prev.app || null) === app && (prev.owner || null) === owner) return;
+  pluginSessions.set(id, {
+    plugin, label,
+    ...(app ? { app } : {}), ...(owner ? { owner, at: Date.now() } : {}),
+  });
   while (pluginSessions.size > SESSION_CAP) pluginSessions.delete(pluginSessions.keys().next().value);
   if (_pluginSessionsPath) try { writeFileSync(_pluginSessionsPath, JSON.stringify([...pluginSessions])); } catch {}
 }

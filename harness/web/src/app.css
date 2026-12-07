@@ -98,10 +98,47 @@ html[data-hx-standalone] body {
   font-family: var(--font-ui);
   text-rendering: optimizeLegibility;
   overscroll-behavior: none;
+  /* 页面本身从不滚（各栏自己滚）：从按钮长出来的面板，玻璃外包框会伸出视口一截，不能把整页撑出滚动条（与 bridge 的 body 同） */
+  overflow: hidden;
 }
 
 html[data-hx-standalone] #app {
   height: 100%;
+}
+
+/* ── 明暗换场（点标志，lib/motion.ts 的 themeReveal）─────────────────────────────────────
+   新画面从标志那一点以柔边圆波铺开；几何与时间在 JS 里用 WAAPI 驱动，这里关掉 UA 的交叉淡化、定好遮罩与原点。
+   html[data-hx-vt] 只在换场进行中存在；名字与 bridge 自己的 html[data-vt] 分开，两边互不串味。 */
+@property --hx-vt-r {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+html[data-hx-vt]::view-transition-old(root),
+html[data-hx-vt]::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+  transform-origin: var(--hx-vt-ox, 50%) var(--hx-vt-oy, 50%);
+}
+html[data-hx-vt]::view-transition-new(root) {
+  -webkit-mask-image: radial-gradient(circle at var(--hx-vt-ox) var(--hx-vt-oy), black calc(var(--hx-vt-r) - var(--hx-vt-f, 200px)), transparent var(--hx-vt-r));
+  mask-image: radial-gradient(circle at var(--hx-vt-ox) var(--hx-vt-oy), black calc(var(--hx-vt-r) - var(--hx-vt-f, 200px)), transparent var(--hx-vt-r));
+}
+/* 被点的标志单独成一层（themeReveal 换场期间给它 view-transition-name）：它翻面的每一帧只更新自己这一小块，
+   不再让整页的实时快照跟着重画。旧快照不要（它就在涟漪起点，一开场就该是新墨色），新的那层不做 UA 的位移与淡入。 */
+html[data-hx-vt]::view-transition-group(hx-vt-mark),
+html[data-hx-vt]::view-transition-new(hx-vt-mark) {
+  animation: none;
+}
+html[data-hx-vt]::view-transition-old(hx-vt-mark) {
+  display: none;
+}
+
+/* 换明暗的那一两帧全页关掉 CSS 过渡（lib/theme.ts 的 suppressTransitions）：一百多个元素同时淡变颜色是切换卡顿的大头 */
+html[data-hx-theme-swap] *,
+html[data-hx-theme-swap] *::before,
+html[data-hx-theme-swap] *::after {
+  transition: none !important;
 }
 
 /* ── 作用域重置 ─────────────────────────────────────────────────────────────────── */
@@ -253,13 +290,11 @@ html.hx-dnd-live {
 .hxroot .md .mdblk > p:last-child {
   margin-bottom: 0.78em;
 }
-/* U7：表格只到了表头、分隔行还没来——先按原文等宽显示 */
-.hxroot .md .md-hold {
-  margin: 0;
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-  white-space: pre-wrap;
-  color: var(--text2);
+/* 流式吐字（bridge 的 claudeFade，MdStream 挂）：先排版后显形。还没轮到的字与盒子（列表项、单元格、引用、代码卡、
+   行内代码、分隔线）挂 .c-wait 隐形占位；淡入中的字由引擎逐帧直接写 inline opacity，这里不需要动画。
+   减弱动态效果在引擎里判，直接实体显示。 */
+.hxroot .md .c-wait {
+  opacity: 0;
 }
 .hxroot .md .md-h {
   font-weight: 600;
@@ -341,8 +376,11 @@ html.hx-dnd-live {
   margin: 0.8em 0 1em;
   border-radius: var(--r-sm);
 }
+/* 分离边框（border-spacing 0，观感同原来的一根根横线）：每条线归属到一个单元格——吐字时还没轮到的单元格隐形，
+   它的线也跟着隐形、随第一个字淡入。collapse 模型的格线由表格统一绘制，单元格透明了线还在，会先冒出整行空格子。 */
 .hxroot .md table {
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: 0.93em;
   min-width: 100%;
   line-height: 1.55;
